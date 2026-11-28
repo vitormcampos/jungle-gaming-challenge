@@ -1,0 +1,53 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-wagering}
+      POSTGRES_USER: ${POSTGRES_USER:-jungle}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-local_dev_only}
+    ports:
+      - "127.0.0.1:${POSTGRES_PORT:-5432}:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - >-
+          pg_isready -U "$${POSTGRES_USER}" -d "$${POSTGRES_DB}"
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 5s
+
+  ministack:
+    image: ministackorg/ministack:1.5.45
+    restart: unless-stopped
+    environment:
+      SERVICES: sqs
+      MINISTACK_REGION: ${AWS_REGION:-us-east-1}
+      PERSIST_STATE: ${MINISTACK_PERSIST_STATE:-1}
+      STATE_DIR: /tmp/ministack-state
+      LOG_LEVEL: ${MINISTACK_LOG_LEVEL:-INFO}
+    ports:
+      - "127.0.0.1:${MINISTACK_PORT:-4566}:4566"
+    volumes:
+      - ministack_state:/tmp/ministack-state
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - >-
+          import urllib.request;
+          urllib.request.urlopen(
+            'http://localhost:4566/_ministack/ready', timeout=2
+          )
+      interval: 5s
+      timeout: 3s
+      retries: 20
+      start_period: 5s
+
+volumes:
+  postgres_data:
+  ministack_state:

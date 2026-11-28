@@ -28,8 +28,29 @@
 ## Project setup
 
 ```bash
-$ bun install
+bun install
+cp .env.example .env
 ```
+
+## Local infrastructure
+
+PostgreSQL and MiniStack (SQS) run in Docker Compose. Start them with:
+
+```bash
+docker compose up -d
+docker compose ps
+```
+
+The database is available at `localhost:5432` and MiniStack at
+`http://localhost:4566`. Both services expose health checks; use
+`docker compose ps` to inspect their status and
+`docker compose logs -f postgres ministack` to inspect startup.
+
+Data is persisted in named Docker volumes. `docker compose down` keeps it;
+`docker compose down -v` removes the volumes and **permanently deletes** local
+state. MiniStack is configured for SQS only and persists its emulator state to
+support restart/recovery tests. The credentials in `.env.example` are local
+placeholders only.
 
 ## Compile and run the project
 
