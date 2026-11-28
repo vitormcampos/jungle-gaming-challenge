@@ -1,0 +1,26 @@
+{
+  "version": 2,
+  "skills": {
+    "mikroorm-patterns": {
+      "source": "young1ll/mikroorm-patterns",
+      "commit": "67ee241be5b8e64b012c8937ef61bdef7c274e15",
+      "sourceType": "github",
+      "skillPath": "skills/mikroorm-patterns/SKILL.md",
+      "computedHash": "658f686a8b9e8c6ff94f29ec5182d0d31d096fa9697fe8aad3e46dde680c3874"
+    },
+    "nestjs-best-practices": {
+      "source": "Kadajett/agent-nestjs-skills",
+      "commit": "3986e0cede33958e000f959031cbee0cd83c2941",
+      "sourceType": "github",
+      "skillPath": "skills/nestjs-best-practices/SKILL.md",
+      "computedHash": "15dfabf74412bab8e6232cbe111b56048aac496d2f151a08995f305475d82fad"
+    },
+    "ponytail": {
+      "source": "DietrichGebert/ponytail",
+      "commit": "ebd8654c2c627f721eb8f9c0d1bd4090a29f9e10",
+      "sourceType": "github",
+      "skillPath": "skills/ponytail/SKILL.md",
+      "computedHash": "56d72677aca02689ac89bd48734e8c19b40ab86716d1257eaf5f1238b43cda6b"
+    }
+  }
+}
