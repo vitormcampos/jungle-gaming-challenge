@@ -38,6 +38,26 @@ describe('validateEnvironment', () => {
     });
   });
 
+  it('requires an explicit database URL in test', () => {
+    expect(() => validateEnvironment({ NODE_ENV: 'test' })).toThrow(
+      'DATABASE_URL is required in test',
+    );
+  });
+
+  it('accepts SQS queue names up to 80 characters including the FIFO suffix', () => {
+    const fifoName = `${'q'.repeat(75)}.fifo`;
+    const standardName = 's'.repeat(80);
+
+    expect(
+      validateEnvironment({ WAGER_TRANSACTIONS_QUEUE_NAME: fifoName })
+        .wageringQueueName,
+    ).toBe(fifoName);
+    expect(
+      validateEnvironment({ WAGER_EVENTS_QUEUE_NAME: standardName })
+        .integrationEventsQueueName,
+    ).toBe(standardName);
+  });
+
   it('requires a database URL in production without exposing its value', () => {
     expect(() => validateEnvironment({ NODE_ENV: 'production' })).toThrow(
       'DATABASE_URL is required in production',
@@ -63,7 +83,9 @@ describe('validateEnvironment', () => {
     { AWS_ENDPOINT_URL: 'ftp://localhost:4566' },
     { AWS_ACCESS_KEY_ID: 'only-one-half' },
     { WAGER_TRANSACTIONS_QUEUE_NAME: 'wager-transactions' },
+    { WAGER_TRANSACTIONS_QUEUE_NAME: `${'q'.repeat(76)}.fifo` },
     { WAGER_EVENTS_QUEUE_NAME: 'wager-events.fifo' },
+    { WAGER_EVENTS_QUEUE_NAME: 's'.repeat(81) },
   ])('rejects invalid settings %#', (invalidSettings) => {
     expect(() => validateEnvironment(invalidSettings)).toThrow(
       'Invalid environment configuration:',

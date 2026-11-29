@@ -18,6 +18,7 @@ type EnvironmentSource = Readonly<Record<string, string | undefined>>;
 const DEVELOPMENT_DATABASE_URL =
   'postgresql://jungle:local_dev_only@localhost:5432/wagering';
 const SQS_NAME_PATTERN = /^[A-Za-z0-9_-]{1,80}(?:\.fifo)?$/;
+const MAX_SQS_QUEUE_NAME_LENGTH = 80;
 
 function invalid(message: string): never {
   throw new Error(`Invalid environment configuration: ${message}`);
@@ -43,7 +44,11 @@ function readQueueName(
 ): string {
   const name = readString(source, key) ?? defaultValue;
 
-  if (!SQS_NAME_PATTERN.test(name) || name.endsWith('.fifo') !== fifo) {
+  if (
+    name.length > MAX_SQS_QUEUE_NAME_LENGTH ||
+    !SQS_NAME_PATTERN.test(name) ||
+    name.endsWith('.fifo') !== fifo
+  ) {
     return invalid(
       `${key} must be a valid ${fifo ? 'FIFO' : 'standard'} SQS queue name`,
     );
@@ -107,9 +112,9 @@ export function validateEnvironment(source: EnvironmentSource): AppEnvironment {
 
   const rawDatabaseUrl =
     readString(source, 'DATABASE_URL') ??
-    (nodeEnvironment === 'production' ? undefined : DEVELOPMENT_DATABASE_URL);
+    (nodeEnvironment === 'development' ? DEVELOPMENT_DATABASE_URL : undefined);
   if (!rawDatabaseUrl) {
-    return invalid('DATABASE_URL is required in production');
+    return invalid(`DATABASE_URL is required in ${nodeEnvironment}`);
   }
   const databaseUrl = validateDatabaseUrl(rawDatabaseUrl);
 
