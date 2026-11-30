@@ -10,11 +10,13 @@ import {
   Post,
   Query,
   Res,
+  UseGuards,
 } from '@nestjs/common';
 import type { Response } from 'express';
 import { CreateWallet } from '../../application/create-wallet.js';
 import { ProcessWagerTransaction } from '../../application/process-wager-transaction.js';
 import { WageringQueries } from '../../application/wagering-queries.js';
+import { ProviderAuthGuard } from './provider-auth.guard.js';
 import {
   invalidInput,
   moneyInput,
@@ -44,6 +46,7 @@ function decodeCursor(value: unknown) {
 }
 
 @Controller()
+@UseGuards(ProviderAuthGuard)
 export class WageringController {
   constructor(
     @Inject(CreateWallet) private readonly create: CreateWallet,

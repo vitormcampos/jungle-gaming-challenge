@@ -79,7 +79,7 @@ describe('Money', () => {
     );
   });
 
-  it.each(['brl', 'BR', 'BRL1', '1RL', 'B R'])(
+  it.each(['brl', 'BR', 'BRL1', '1RL', 'B R', 'ZZZ'])(
     'rejects invalid currency %j',
     (currency) => {
       expect(() => Money.zero(currency)).toThrow(InvalidCurrencyCodeError);

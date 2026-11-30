@@ -24,6 +24,7 @@ describe('WagerMetrics', () => {
     metrics.recordTransaction('PROCESSED', 'http');
     metrics.recordTransaction('REJECTED', 'sqs');
     metrics.recordDuplicate('idempotency');
+    metrics.recordReconciliationMismatch();
     metrics.recordRetry('outbox_relay');
     metrics.recordLockConflict('40P01');
     metrics.observeProcessingDuration('http', 0.025);
@@ -39,6 +40,7 @@ describe('WagerMetrics', () => {
       'wager_transactions_total{status="REJECTED",source="sqs"} 1',
     );
     expect(result.body).toContain('wager_duplicates_total{source="idempotency"} 1');
+    expect(result.body).toContain('wager_reconciliation_mismatches_total 1');
     expect(result.body).toContain(
       'wager_retries_total{component="outbox_relay"} 1',
     );

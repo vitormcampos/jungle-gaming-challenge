@@ -26,7 +26,7 @@ export class InvalidCurrencyCodeError extends DomainError {
   constructor() {
     super(
       'INVALID_CURRENCY_CODE',
-      'Currency code must contain three uppercase letters',
+      'Currency code must be a supported ISO-4217 code',
     );
   }
 }

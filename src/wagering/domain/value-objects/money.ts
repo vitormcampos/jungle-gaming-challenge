@@ -6,7 +6,7 @@ import {
 import type { MoneyProps } from './money.types.js';
 
 const AMOUNT_PATTERN = /^(\d+)\.(\d{2})$/;
-const CURRENCY_PATTERN = /^[A-Z]{3}$/;
+const ISO_4217_CURRENCIES = new Set(Intl.supportedValuesOf('currency'));
 const MINOR_UNITS_PER_MAJOR = 100n;
 
 export class Money {
@@ -14,7 +14,7 @@ export class Money {
   readonly currency: string;
 
   private constructor(minorUnits: bigint, currency: string) {
-    if (!CURRENCY_PATTERN.test(currency)) {
+    if (!ISO_4217_CURRENCIES.has(currency)) {
       throw new InvalidCurrencyCodeError();
     }
 

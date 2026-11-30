@@ -10,6 +10,7 @@ import { WagerConsumer } from './infrastructure/sqs/wager-consumer.js';
 import { WagerQueues } from './infrastructure/sqs/wager-queues.js';
 import { WageringHttpFilter } from './presentation/http/wagering-http.filter.js';
 import { WageringController } from './presentation/http/wagering.controller.js';
+import { ProviderAuthGuard } from './presentation/http/provider-auth.guard.js';
 import { MetricsController } from './observability/metrics.controller.js';
 import { WagerMetrics } from './observability/wager-metrics.service.js';
 
@@ -19,6 +20,7 @@ import { WagerMetrics } from './observability/wager-metrics.service.js';
     CreateWallet,
     ProcessWagerTransaction,
     WageringQueries,
+    ProviderAuthGuard,
     WagerQueues,
     WagerConsumer,
     OutboxRelay,

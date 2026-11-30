@@ -36,6 +36,11 @@ export class WagerMetrics {
     labelNames: ['status', 'source'],
     registers: [this.registry],
   });
+  private readonly reconciliationMismatches = new Counter({
+    name: 'wager_reconciliation_mismatches_total',
+    help: 'Wallet reconciliations where stored balance differs from the ledger.',
+    registers: [this.registry],
+  });
   private readonly duplicates = new Counter<'source'>({
     name: 'wager_duplicates_total',
     help: 'Idempotent or inbox duplicate deliveries observed by this instance.',
@@ -115,6 +120,10 @@ export class WagerMetrics {
 
   recordTransaction(status: WagerTransactionStatus, source: WagerMetricSource) {
     this.transactions.inc({ status, source });
+  }
+
+  recordReconciliationMismatch() {
+    this.reconciliationMismatches.inc();
   }
 
   recordDuplicate(source: 'idempotency' | 'inbox') {

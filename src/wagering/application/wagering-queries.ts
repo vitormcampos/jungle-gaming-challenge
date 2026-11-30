@@ -1,16 +1,19 @@
 import { EntityManager } from '@mikro-orm/postgresql';
-import { Inject, Injectable, Logger } from '@nestjs/common';
+import { Inject, Injectable, Logger, Optional } from '@nestjs/common';
 import { LedgerRecord } from '../infrastructure/persistence/entities/ledger-record.entity.js';
 import { WagerRecord } from '../infrastructure/persistence/entities/wager-record.entity.js';
 import { WalletRecord } from '../infrastructure/persistence/entities/wallet-record.entity.js';
 import { WageringError } from './wagering-error.js';
+import { WagerMetrics } from '../observability/wager-metrics.service.js';
 
 @Injectable()
 export class WageringQueries {
   private readonly logger = new Logger(WageringQueries.name);
-  private reconciliationMismatches = 0;
 
-  constructor(@Inject(EntityManager) private readonly em: EntityManager) {}
+  constructor(
+    @Inject(EntityManager) private readonly em: EntityManager,
+    @Optional() @Inject(WagerMetrics) private readonly metrics?: WagerMetrics,
+  ) {}
 
   async wallet(id: string) {
     const row = await this.em.fork().findOne(WalletRecord, id);
@@ -111,12 +114,11 @@ export class WageringQueries {
     if (!row) throw new WageringError('WALLET_NOT_FOUND');
 
     if (!row.consistent) {
-      this.reconciliationMismatches++;
+      this.metrics?.recordReconciliationMismatch();
       this.logger.warn('reconciliation_mismatch', {
         event: 'reconciliation_mismatch',
         walletId,
         correlationId,
-        count: this.reconciliationMismatches,
       });
     }
 

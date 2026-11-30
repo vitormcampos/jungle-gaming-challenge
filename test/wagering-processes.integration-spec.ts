@@ -1,6 +1,8 @@
 import { spawn, type ChildProcessByStdio } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
 import type { Readable } from 'node:stream';
 import { createInterface } from 'node:readline';
+import { SendMessageCommand } from '@aws-sdk/client-sqs';
 import { MikroORM } from '@mikro-orm/postgresql';
 import { ConfigService } from '@nestjs/config';
 import {
@@ -22,6 +24,7 @@ interface ManagedProcess {
   child: ChildProcessByStdio<null, Readable, Readable>;
   endpoint: string;
   commandQueueUrl: string;
+  stderrText: () => string;
 }
 
 let postgres: StartedPostgreSqlContainer | undefined;
@@ -75,7 +78,12 @@ afterAll(async () => {
   }
 });
 
-async function startApplicationProcess(): Promise<ManagedProcess> {
+async function startApplicationProcess(options: {
+  commandQueueName?: string;
+  deadLetterQueueName?: string;
+  pauseBeforeAck?: boolean;
+  reportAck?: boolean;
+} = {}): Promise<ManagedProcess> {
   const child = spawn(
     'bun',
     ['run', 'test/fixtures/wager-process.ts'],
@@ -91,9 +99,13 @@ async function startApplicationProcess(): Promise<ManagedProcess> {
         AWS_ACCESS_KEY_ID: 'test',
         AWS_SECRET_ACCESS_KEY: 'test',
         AWS_EC2_METADATA_DISABLED: 'true',
-        WAGER_TRANSACTIONS_QUEUE_NAME: 'wager-transactions.fifo',
-        WAGER_TRANSACTIONS_DLQ_NAME: 'wager-transactions-dlq.fifo',
+        WAGER_TRANSACTIONS_QUEUE_NAME:
+          options.commandQueueName ?? 'wager-transactions.fifo',
+        WAGER_TRANSACTIONS_DLQ_NAME:
+          options.deadLetterQueueName ?? 'wager-transactions-dlq.fifo',
         WAGER_EVENTS_QUEUE_NAME: 'wager-events',
+        WAGER_TEST_PAUSE_BEFORE_ACK: options.pauseBeforeAck ? '1' : '0',
+        WAGER_TEST_REPORT_ACK: options.reportAck ? '1' : '0',
         REFERENCE_WORKER_INTERVAL_MS: '60000',
         REFERENCE_WORKER_BATCH_SIZE: '10',
       },
@@ -112,6 +124,7 @@ async function startApplicationProcess(): Promise<ManagedProcess> {
     child,
     endpoint: `http://127.0.0.1:${ready.port}`,
     commandQueueUrl: ready.queueUrl,
+    stderrText: () => stderr,
   };
 }
 
@@ -163,7 +176,19 @@ async function stopProcess(worker: ManagedProcess): Promise<void> {
     worker.child.once('exit', onExit);
   });
   worker.child.kill('SIGTERM');
-  await exited;
+  try {
+    await exited;
+  } catch {
+    const killed = waitForProcessExit(worker);
+    worker.child.kill('SIGKILL');
+    await killed;
+  }
+}
+
+function waitForProcessExit(worker: ManagedProcess): Promise<void> {
+  if (worker.child.exitCode !== null || worker.child.signalCode !== null)
+    return Promise.resolve();
+  return new Promise((resolve) => worker.child.once('exit', () => resolve()));
 }
 
 async function post(
@@ -339,4 +364,102 @@ it('serializes distinct bets from different processes and keeps wallets independ
       entries: 2,
       version: '2',
     });
+});
+
+it('recovers a committed SQS command after the consumer process dies before ACK', async () => {
+  const queueSuffix = randomUUID().replaceAll('-', '');
+  const queueName = `wager-crash-${queueSuffix}.fifo`;
+  const deadLetterQueueName = `wager-crash-dlq-${queueSuffix}.fifo`;
+  const crashing = await startApplicationProcess({
+    commandQueueName: queueName,
+    deadLetterQueueName,
+    pauseBeforeAck: true,
+  });
+  workers.push(crashing);
+
+  let restarted: ManagedProcess | undefined;
+  try {
+    const wallet = await createWallet(workers[0]);
+    const messageId = randomUUID();
+    const externalTransactionId = randomUUID();
+    const messageBody = JSON.stringify({
+      version: 1,
+      messageId,
+      idempotencyKey: `crash-recovery-${messageId}`,
+      payload: wager(wallet, externalTransactionId, '80.00'),
+    });
+    await queues.client.send(
+      new SendMessageCommand({
+        QueueUrl: crashing.commandQueueUrl,
+        MessageBody: messageBody,
+        MessageGroupId: wallet.walletId,
+        MessageDeduplicationId: messageId,
+      }),
+    );
+
+    const markerPrefix = 'WAGER_TEST_BEFORE_ACK';
+    await vi.waitFor(
+      () => expect(crashing.stderrText()).toContain(markerPrefix),
+      { timeout: 20_000, interval: 100 },
+    );
+
+    const crashed = waitForProcessExit(crashing);
+    crashing.child.kill('SIGKILL');
+    await crashed;
+    expect(crashing.child.signalCode).toBe('SIGKILL');
+
+    expect(await financialState(wallet.walletId)).toMatchObject({
+      balance: '20.00',
+      ledger: '20.00',
+      entries: 2,
+      version: '2',
+    });
+    const [committed] = await orm.em.fork().execute<
+      { wagers: number; debits: number; inbox: number }[]
+    >(
+      `SELECT count(*)::int AS wagers,
+        (SELECT count(*)::int FROM wallet_ledger_entries WHERE wallet_id = ? AND direction = 'DEBIT') AS debits,
+        (SELECT count(*)::int FROM inbox_messages WHERE consumer_name = 'wager-transactions-v1' AND message_id = ?) AS inbox
+       FROM wager_transactions WHERE provider_id = 'process-integration' AND external_transaction_id = ?`,
+      [wallet.walletId, messageId, externalTransactionId],
+    );
+    expect(committed).toEqual({ wagers: 1, debits: 1, inbox: 1 });
+
+    restarted = await startApplicationProcess({
+      commandQueueName: queueName,
+      deadLetterQueueName,
+      reportAck: true,
+    });
+    workers.push(restarted);
+    // The test fixture reduces the receive visibility to five seconds so the
+    // exact unacknowledged FIFO message is redelivered after the process dies.
+    await vi.waitFor(
+      () => expect(restarted!.stderrText()).toContain('WAGER_TEST_ACKED'),
+      { timeout: 20_000, interval: 100 },
+    );
+
+    expect(await financialState(wallet.walletId)).toMatchObject({
+      balance: '20.00',
+      ledger: '20.00',
+      entries: 2,
+      version: '2',
+    });
+    const [recovered] = await orm.em.fork().execute<
+      { wagers: number; debits: number; inbox: number }[]
+    >(
+      `SELECT count(*)::int AS wagers,
+        (SELECT count(*)::int FROM wallet_ledger_entries WHERE wallet_id = ? AND direction = 'DEBIT') AS debits,
+        (SELECT count(*)::int FROM inbox_messages WHERE consumer_name = 'wager-transactions-v1' AND message_id = ?) AS inbox
+       FROM wager_transactions WHERE provider_id = 'process-integration' AND external_transaction_id = ?`,
+      [wallet.walletId, messageId, externalTransactionId],
+    );
+    expect(recovered).toEqual({ wagers: 1, debits: 1, inbox: 1 });
+  } finally {
+    if (crashing.child.exitCode === null && crashing.child.signalCode === null) {
+      const killed = waitForProcessExit(crashing);
+      crashing.child.kill('SIGKILL');
+      await killed;
+    }
+    if (restarted) await stopProcess(restarted);
+  }
 });

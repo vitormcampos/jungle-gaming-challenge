@@ -328,6 +328,8 @@ it('maps exhausted SQL retries to a retryable 503 and reports discrepancies with
     difference: money('1.00'),
     consistent: false,
   });
+  const metrics = await http.get('/metrics').expect(200);
+  expect(metrics.text).toContain('wager_reconciliation_mismatches_total 1');
   const unchanged = await http.get(`/wallets/${walletId}`).expect(200);
   expect(unchanged.body.balance).toEqual(money('81.00'));
 });
