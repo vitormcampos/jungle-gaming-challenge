@@ -5,6 +5,7 @@ import {
   WagerRuleError,
 } from '../domain-error.js';
 import { Money } from '../value-objects/money.js';
+import { exceedsWageringMoneyLimit } from '../value-objects/wagering-money-limit.js';
 import type { WagerTransaction } from './wager-transaction.entity.js';
 import { WalletLedgerEntry } from './wallet-ledger-entry.entity.js';
 import type { LedgerDirection } from './wallet-ledger-entry.types.js';
@@ -129,6 +130,12 @@ export class Wallet {
       direction === 'CREDIT'
         ? balanceBefore.add(transaction.money)
         : balanceBefore.subtract(transaction.money);
+    if (direction === 'CREDIT' && exceedsWageringMoneyLimit(balanceAfter)) {
+      throw new WagerRuleError(
+        'BALANCE_LIMIT_EXCEEDED',
+        'Credit would exceed the wallet balance limit',
+      );
+    }
     const entry = WalletLedgerEntry.create({
       id: options.ledgerEntryId,
       walletId: this.id,

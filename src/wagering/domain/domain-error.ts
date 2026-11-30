@@ -38,6 +38,8 @@ export class CurrencyMismatchError extends DomainError {
 }
 
 export class WagerRuleError extends DomainError {
+  declare readonly failureCode: WagerFailureCode;
+
   constructor(failureCode: WagerFailureCode, message: string) {
     super(failureCode, message);
   }

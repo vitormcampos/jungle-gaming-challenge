@@ -31,6 +31,7 @@ const ACTIVE_REVERSAL_STATUSES = new Set<WagerTransactionStatus>([
 
 const FAILURE_CODES = new Set<WagerFailureCode>([
   'INSUFFICIENT_FUNDS',
+  'BALANCE_LIMIT_EXCEEDED',
   'REVERSAL_WOULD_OVERDRAW',
   'REFERENCE_NOT_FOUND',
   'INVALID_REFERENCE',
@@ -162,10 +163,7 @@ export class WagerTransaction {
     this.transitionTo('FAILED', failureCode);
   }
 
-  validateReference(
-    reference: WagerTransaction,
-    relatedTransactions: readonly WagerTransaction[] = [],
-  ): void {
+  validateReferenceTarget(reference: WagerTransaction): void {
     if (
       !this.referenceExternalTransactionId ||
       this.referenceExternalTransactionId !== reference.externalTransactionId ||
@@ -196,13 +194,6 @@ export class WagerTransaction {
         'Reference must belong to the same round',
       );
     }
-    if (reference.status !== 'PROCESSED') {
-      throw new WagerRuleError(
-        'INVALID_REFERENCE',
-        'Reference is not processed',
-      );
-    }
-
     let validReferenceKind = false;
     switch (this.kind) {
       case 'WIN':
@@ -235,12 +226,25 @@ export class WagerTransaction {
         'Reversal amount must equal the referenced transaction amount',
       );
     }
+  }
 
-    if (this.kind === 'REFUND' || this.kind === 'ROLLBACK') {
+  validateReference(
+    reference: WagerTransaction,
+    relatedTransactions: readonly WagerTransaction[] = [],
+  ): void {
+    this.validateReferenceTarget(reference);
+    if (reference.status !== 'PROCESSED') {
+      throw new WagerRuleError(
+        'INVALID_REFERENCE',
+        'Reference is not processed',
+      );
+    }
+    if (this.requiresReference()) {
       const alreadyReversed = relatedTransactions.some(
         (transaction) =>
           transaction.id !== this.id &&
           transaction.providerId === this.providerId &&
+          transaction.walletId === this.walletId &&
           transaction.kind === this.kind &&
           transaction.referenceExternalTransactionId ===
             reference.externalTransactionId &&
