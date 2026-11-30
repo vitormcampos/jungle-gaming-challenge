@@ -19,6 +19,7 @@ export class Migration20261129000000 extends Migration {
       CONSTRAINT wallets_player_currency_unique UNIQUE (player_id, currency),
       UNIQUE (id, currency)
     );`);
+
     this.addSql(`CREATE TABLE wager_transactions (
       id uuid PRIMARY KEY,
       wallet_id uuid NOT NULL REFERENCES wallets(id),
@@ -74,6 +75,7 @@ export class Migration20261129000000 extends Migration {
     this.addSql(
       `CREATE INDEX wagers_pending_idx ON wager_transactions (reference_next_attempt_at, id) WHERE status = 'PENDING_REFERENCE';`,
     );
+
     this.addSql(`CREATE TABLE wager_idempotency_keys (
       provider_id text NOT NULL,
       idempotency_key text NOT NULL CHECK (btrim(idempotency_key) <> ''),
@@ -84,6 +86,7 @@ export class Migration20261129000000 extends Migration {
     this.addSql(
       'CREATE INDEX wager_idempotency_transaction_idx ON wager_idempotency_keys (transaction_id);',
     );
+
     this.addSql(`CREATE TABLE wallet_ledger_entries (
       id uuid PRIMARY KEY,
       wallet_id uuid NOT NULL,
@@ -102,6 +105,7 @@ export class Migration20261129000000 extends Migration {
     this.addSql(
       'CREATE INDEX ledger_cursor_idx ON wallet_ledger_entries (wallet_id, created_at, id);',
     );
+
     this
       .addSql(`CREATE FUNCTION reject_ledger_mutation() RETURNS trigger LANGUAGE plpgsql AS $$
       BEGIN RAISE EXCEPTION 'Ledger is append-only' USING ERRCODE = '23514'; END;
@@ -109,6 +113,7 @@ export class Migration20261129000000 extends Migration {
     this
       .addSql(`CREATE TRIGGER ledger_append_only BEFORE UPDATE OR DELETE OR TRUNCATE ON wallet_ledger_entries
       FOR EACH STATEMENT EXECUTE FUNCTION reject_ledger_mutation();`);
+
     this
       .addSql(`CREATE FUNCTION reject_terminal_wager_update() RETURNS trigger LANGUAGE plpgsql AS $$
       BEGIN
@@ -121,6 +126,7 @@ export class Migration20261129000000 extends Migration {
     this
       .addSql(`CREATE TRIGGER wagers_terminal_immutable BEFORE UPDATE ON wager_transactions
       FOR EACH ROW EXECUTE FUNCTION reject_terminal_wager_update();`);
+
     this.addSql(`CREATE TABLE inbox_messages (
       consumer_name text NOT NULL,
       message_id text NOT NULL,
@@ -129,6 +135,7 @@ export class Migration20261129000000 extends Migration {
       processed_at timestamptz NOT NULL,
       PRIMARY KEY (consumer_name, message_id)
     );`);
+
     this.addSql(`CREATE TABLE outbox_messages (
       event_id uuid PRIMARY KEY,
       aggregate_id uuid NOT NULL,

@@ -1,0 +1,232 @@
+import { randomUUID } from 'node:crypto';
+import { MikroOrmModule } from '@mikro-orm/nestjs';
+import { MikroORM } from '@mikro-orm/postgresql';
+import { Test } from '@nestjs/testing';
+import type { INestApplication } from '@nestjs/common';
+import {
+  PostgreSqlContainer,
+  type StartedPostgreSqlContainer,
+} from '@testcontainers/postgresql';
+import request from 'supertest';
+import { postgresConfig } from '../db/postgres.config.js';
+import { OutboxRelay } from '../src/wagering/infrastructure/sqs/outbox-relay.js';
+import { WagerConsumer } from '../src/wagering/infrastructure/sqs/wager-consumer.js';
+import { WagerQueues } from '../src/wagering/infrastructure/sqs/wager-queues.js';
+import { WageringModule } from '../src/wagering/wagering.module.js';
+
+let container: StartedPostgreSqlContainer | undefined;
+let app: INestApplication | undefined;
+const money = (amount: string) => ({ amount, currency: 'BRL' });
+
+beforeAll(async () => {
+  container = await new PostgreSqlContainer('postgres:16-alpine').start();
+  const databaseUrl = container.getConnectionUri();
+  await using orm = await MikroORM.init(postgresConfig(databaseUrl));
+  await orm.migrator.up();
+
+  const module = await Test.createTestingModule({
+    imports: [
+      MikroOrmModule.forRoot(postgresConfig(databaseUrl)),
+      WageringModule,
+    ],
+  })
+    .overrideProvider(WagerQueues)
+    .useValue({})
+    .overrideProvider(WagerConsumer)
+    .useValue({})
+    .overrideProvider(OutboxRelay)
+    .useValue({})
+    .compile();
+
+  app = module.createNestApplication({ logger: false });
+  await app.init();
+});
+
+afterAll(async () => {
+  try {
+    await app?.close();
+  } finally {
+    await container?.stop();
+  }
+});
+
+it('validates and exposes a reconciled, paginated financial flow', async () => {
+  const http = request(app!.getHttpServer());
+  const playerId = randomUUID();
+  const openingBalance = money('100.00');
+  const opened = await http
+    .post('/wallets')
+    .send({ playerId, openingBalance })
+    .expect(201);
+  const wallet = `/wallets/${opened.body.walletId}`;
+  await http.post('/wallets').send({ playerId, openingBalance }).expect(409);
+
+  const transactions = '/wagering/transactions';
+  const wager = {
+    playerId,
+    walletId: opened.body.walletId,
+    providerId: 'provider',
+    gameId: 'game',
+    roundId: 'round',
+    externalTransactionId: 'bet',
+    kind: 'BET',
+    money: money('80.00'),
+  };
+
+  await http
+    .post(transactions)
+    .send(wager)
+    .expect(400, { failureCode: 'INVALID_COMMAND' });
+  await http
+    .post(transactions)
+    .set('Idempotency-Key', 'bet')
+    .send({ ...wager, kind: 'OPENING' })
+    .expect(400);
+  await http
+    .post(transactions)
+    .set('Idempotency-Key', 'bet')
+    .send({ ...wager, money: money('1.001') })
+    .expect(400);
+
+  const submitted = await http
+    .post(transactions)
+    .set('Idempotency-Key', 'bet')
+    .send(wager)
+    .expect(200);
+  await http
+    .post(transactions)
+    .set('Idempotency-Key', 'bet')
+    .send(wager)
+    .expect(200, { ...submitted.body, idempotentReplay: true });
+  await http
+    .post(transactions)
+    .set('Idempotency-Key', 'bet')
+    .send({ ...wager, money: money('2.00') })
+    .expect(409, { failureCode: 'TRANSACTION_ID_CONFLICT' });
+
+  const rejected = await http
+    .post(transactions)
+    .set('Idempotency-Key', 'extra')
+    .send({ ...wager, externalTransactionId: 'extra' })
+    .expect(422);
+  expect(rejected.body.failureCode).toBe('INSUFFICIENT_FUNDS');
+  await http
+    .post(transactions)
+    .set('Idempotency-Key', 'refund')
+    .send({
+      ...wager,
+      kind: 'REFUND',
+      externalTransactionId: 'refund',
+      referenceExternalTransactionId: 'future',
+    })
+    .expect(202);
+
+  const byId = await http
+    .get(`${transactions}/${submitted.body.transactionId}`)
+    .expect(200);
+  await http
+    .get(`${transactions}/external/provider/bet`)
+    .expect(200, byId.body);
+  await http
+    .get(`${transactions}/external/other/bet`)
+    .expect(404, { failureCode: 'TRANSACTION_NOT_FOUND' });
+
+  const balance = await http.get(wallet).expect(200);
+  expect(balance.body).toMatchObject({ balance: money('20.00'), version: '2' });
+
+  const first = await http
+    .get(`${wallet}/ledger`)
+    .query({ limit: 1 })
+    .expect(200);
+  const second = await http
+    .get(`${wallet}/ledger`)
+    .query({ limit: 1, cursor: first.body.nextCursor })
+    .expect(200);
+  expect(first.body.items[0].direction).toBe('CREDIT');
+  expect(second.body.items[0].direction).toBe('DEBIT');
+  expect(second.body.nextCursor).toBeNull();
+  await http.get(`${wallet}/ledger`).query({ cursor: 'bad' }).expect(400);
+
+  const reconciliation = await http
+    .post(`${wallet}/reconciliation`)
+    .expect(200);
+  expect(reconciliation.body).toMatchObject({
+    storedBalance: money('20.00'),
+    calculatedBalance: money('20.00'),
+    difference: money('0.00'),
+    consistent: true,
+    entryCount: '2',
+  });
+});
+
+it('maps exhausted SQL retries to a retryable 503 and reports discrepancies without repair', async () => {
+  const http = request(app!.getHttpServer());
+  const playerId = randomUUID();
+  const opened = await http
+    .post('/wallets')
+    .send({ playerId, openingBalance: money('100.00') })
+    .expect(201);
+  const walletId: string = opened.body.walletId;
+
+  await using orm = await MikroORM.init(
+    postgresConfig(container!.getConnectionUri()),
+  );
+  const em = orm.em.fork();
+  await em.execute(
+    `CREATE FUNCTION integration_break_wallet() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'simulated serialization failure' USING ERRCODE = '40001'; END; $$`,
+  );
+  await em.execute(
+    `CREATE TRIGGER integration_break_wallet BEFORE UPDATE ON wallets FOR EACH STATEMENT EXECUTE FUNCTION integration_break_wallet()`,
+  );
+
+  const submit = () =>
+    http
+      .post('/wagering/transactions')
+      .set('Idempotency-Key', playerId)
+      .send({
+        playerId,
+        walletId,
+        providerId: 'provider',
+        gameId: 'game',
+        roundId: 'round',
+        externalTransactionId: playerId,
+        kind: 'BET',
+        money: money('20.00'),
+      });
+
+  try {
+    await submit().expect(503, {
+      failureCode: 'TEMPORARILY_UNAVAILABLE',
+      retryable: true,
+    });
+  } finally {
+    await em.execute('DROP TRIGGER integration_break_wallet ON wallets');
+    await em.execute('DROP FUNCTION integration_break_wallet()');
+  }
+
+  const submitted = await submit().expect(200);
+  expect(submitted.body.idempotentReplay).toBe(false);
+  const reconciled = await http
+    .post(`/wallets/${walletId}/reconciliation`)
+    .expect(200);
+  expect(reconciled.body).toMatchObject({
+    calculatedBalance: money('80.00'),
+    storedBalance: money('80.00'),
+    consistent: true,
+  });
+
+  await em.execute('UPDATE wallets SET balance = 81.00 WHERE id = ?', [
+    walletId,
+  ]);
+  const mismatch = await http
+    .post(`/wallets/${walletId}/reconciliation`)
+    .expect(200);
+  expect(mismatch.body).toMatchObject({
+    calculatedBalance: money('80.00'),
+    storedBalance: money('81.00'),
+    difference: money('1.00'),
+    consistent: false,
+  });
+  const unchanged = await http.get(`/wallets/${walletId}`).expect(200);
+  expect(unchanged.body.balance).toEqual(money('81.00'));
+});

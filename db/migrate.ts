@@ -1,5 +1,5 @@
 import { MikroORM } from '@mikro-orm/postgresql';
-import { validateEnvironment } from '../../../config/environment.js';
+import { validateEnvironment } from '../src/config/environment.js';
 import { postgresConfig } from './postgres.config.js';
 
 const direction = process.argv[2];
@@ -12,6 +12,7 @@ if (!process.env.DATABASE_URL?.trim()) {
 
 const { databaseUrl } = validateEnvironment(process.env);
 const orm = await MikroORM.init(postgresConfig(databaseUrl));
+
 try {
   if (direction === 'up') await orm.migrator.up();
   else await orm.migrator.down();

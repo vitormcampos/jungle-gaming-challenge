@@ -1,8 +1,9 @@
 import { Module } from '@nestjs/common';
-import { ConfigModule } from '@nestjs/config';
+import { ConfigModule, ConfigService } from '@nestjs/config';
+import { MikroOrmModule } from '@mikro-orm/nestjs';
+import { PostgreSqlDriver } from '@mikro-orm/postgresql';
+import { postgresConfig } from '../db/postgres.config.js';
 import { validateEnvironment } from './config/environment.js';
-import { AppController } from './app.controller.js';
-import { AppService } from './app.service.js';
 import { WageringModule } from './wagering/wagering.module.js';
 
 @Module({
@@ -11,9 +12,13 @@ import { WageringModule } from './wagering/wagering.module.js';
       isGlobal: true,
       validate: validateEnvironment,
     }),
+    MikroOrmModule.forRootAsync({
+      driver: PostgreSqlDriver,
+      inject: [ConfigService],
+      useFactory: (config: ConfigService) =>
+        postgresConfig(config.getOrThrow<string>('databaseUrl')),
+    }),
     WageringModule,
   ],
-  controllers: [AppController],
-  providers: [AppService],
 })
 export class AppModule {}

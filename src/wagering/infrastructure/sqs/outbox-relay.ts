@@ -1,0 +1,134 @@
+import { SendMessageCommand } from '@aws-sdk/client-sqs';
+import { EntityManager } from '@mikro-orm/postgresql';
+import {
+  Inject,
+  Injectable,
+  Logger,
+  type BeforeApplicationShutdown,
+  type OnApplicationBootstrap,
+} from '@nestjs/common';
+import { randomUUID } from 'node:crypto';
+import { setTimeout as delay } from 'node:timers/promises';
+import type { IntegrationEventEnvelope } from '../../domain/events/integration-event.types.js';
+import { WagerQueues } from './wager-queues.js';
+
+@Injectable()
+export class OutboxRelay
+  implements OnApplicationBootstrap, BeforeApplicationShutdown
+{
+  private readonly logger = new Logger(OutboxRelay.name);
+  private readonly stop = new AbortController();
+  private running?: Promise<void>;
+
+  constructor(
+    @Inject(EntityManager) private readonly em: EntityManager,
+    @Inject(WagerQueues) private readonly queues: WagerQueues,
+  ) {}
+
+  onApplicationBootstrap(): void {
+    this.running = this.run();
+  }
+
+  async beforeApplicationShutdown(): Promise<void> {
+    this.stop.abort();
+    await this.running;
+  }
+
+  private async run(): Promise<void> {
+    while (!this.stop.signal.aborted) {
+      try {
+        if (await this.publishOnce()) continue;
+      } catch (error) {
+        this.logger.error({
+          event: 'outbox_relay_failed',
+          errorType: error instanceof Error ? error.name : 'unknown',
+        });
+      }
+
+      await delay(1000, undefined, { signal: this.stop.signal }).catch(
+        () => undefined,
+      );
+    }
+  }
+
+  async publishOnce(): Promise<boolean> {
+    const token = randomUUID();
+    const em = this.em.fork();
+
+    // One autocommitted statement claims the row; no SQL lock spans the SQS request.
+    const [row] = await em.execute<
+      {
+        event_id: string;
+        attempts: number;
+        payload: IntegrationEventEnvelope<string, object>;
+        lag_ms: string;
+      }[]
+    >(
+      `
+      WITH next_event AS (
+        SELECT event_id FROM outbox_messages
+        WHERE published_at IS NULL AND available_at <= now()
+          AND (lease_until IS NULL OR lease_until <= now())
+        ORDER BY available_at, event_id LIMIT 1 FOR UPDATE SKIP LOCKED
+      ) UPDATE outbox_messages o
+        SET lease_token = ?, lease_until = now() + interval '30 seconds', attempts = o.attempts + 1
+      FROM next_event n WHERE o.event_id = n.event_id
+      RETURNING o.event_id, o.attempts, o.payload,
+        (extract(epoch FROM now() - o.created_at) * 1000)::bigint::text AS lag_ms
+    `,
+      [token],
+    );
+    if (!row) return false;
+
+    const context = {
+      eventId: row.event_id,
+      attempts: row.attempts,
+      lagMs: Number(row.lag_ms),
+      correlationId: row.payload.correlationId,
+      causationId: row.payload.causationId,
+    };
+
+    try {
+      if (row.payload.eventId !== row.event_id)
+        throw new Error('Outbox payload eventId does not match row');
+
+      await this.queues.client.send(
+        new SendMessageCommand({
+          QueueUrl: await this.queues.eventUrl(),
+          MessageBody: JSON.stringify(row.payload),
+        }),
+        { abortSignal: AbortSignal.timeout(5000) },
+      );
+    } catch (error) {
+      const backoff = Math.min(900, 2 ** Math.min(row.attempts - 1, 10));
+      this.logger.warn({
+        event: 'outbox_publish_retry',
+        ...context,
+        backoff,
+        errorType: error instanceof Error ? error.name : 'unknown',
+      });
+
+      await em.execute(
+        `UPDATE outbox_messages SET available_at = now() + (? * interval '1 second'), lease_until = NULL, lease_token = NULL
+        WHERE event_id = ? AND lease_token = ? AND lease_until > now() AND published_at IS NULL`,
+        [backoff, row.event_id, token],
+      );
+      return true;
+    }
+
+    const marked = await em.execute<{ event_id: string }[]>(
+      `UPDATE outbox_messages SET published_at = now(), lease_until = NULL, lease_token = NULL
+      WHERE event_id = ? AND lease_token = ? AND lease_until > now() AND published_at IS NULL RETURNING event_id`,
+      [row.event_id, token],
+    );
+    if (marked.length)
+      this.logger.log({ event: 'outbox_published', ...context });
+    else
+      this.logger.warn({
+        event: 'outbox_claim_expired_after_send',
+        ...context,
+      });
+
+    return true;
+  }
+}

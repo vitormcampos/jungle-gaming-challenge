@@ -11,7 +11,7 @@ import { OutboxRecord } from '../src/wagering/infrastructure/persistence/entitie
 import { WagerKey } from '../src/wagering/infrastructure/persistence/entities/wager-key.entity.js';
 import { WagerRecord } from '../src/wagering/infrastructure/persistence/entities/wager-record.entity.js';
 import { WalletRecord } from '../src/wagering/infrastructure/persistence/entities/wallet-record.entity.js';
-import { postgresConfig } from '../src/wagering/infrastructure/persistence/postgres.config.js';
+import { postgresConfig } from '../db/postgres.config.js';
 
 const connect = (url: string) => MikroORM.init(postgresConfig(url));
 
@@ -23,6 +23,7 @@ beforeAll(async () => {
   for (let i = 0; i < 3; i++) {
     instances.push(await connect(container.getConnectionUri()));
   }
+
   await instances[0].migrator.up();
 });
 
@@ -51,6 +52,7 @@ function command(
   overrides: Partial<ProcessWagerCommand> = {},
 ): ProcessWagerCommand {
   const externalTransactionId = crypto.randomUUID();
+
   return {
     walletId: wallet.walletId,
     playerId: wallet.playerId,
@@ -78,6 +80,7 @@ async function reconciled(
      count(*)::int AS entries FROM wallet_ledger_entries WHERE wallet_id = ?`,
     [walletId],
   );
+
   expect(wallet.balance).toBe(expectedBalance);
   expect(wallet.version).toBe(version);
   expect(ledger).toEqual({ balance: wallet.balance, entries: expectedEntries });
@@ -86,8 +89,10 @@ async function reconciled(
 it('opens wallets atomically, with a credit only for positive opening balances', async () => {
   const wallet = await createWallet('100.00');
   const zero = await createWallet('0.00');
+
   await reconciled(wallet.walletId, '100.00', 1, 1n);
   await reconciled(zero.walletId, '0.00', 0, 1n);
+
   const em = instances[0].em.fork();
   expect(await em.count(WagerRecord, { walletId: zero.walletId })).toBe(0);
   const opening = await em.findOneOrFail(WagerRecord, {
@@ -100,6 +105,7 @@ it('opens wallets atomically, with a credit only for positive opening balances',
       aggregateId: { $in: [opening.id, wallet.walletId] },
     }),
   ).toBe(2);
+
   const entry = await em.findOneOrFail(LedgerRecord, {
     walletId: wallet.walletId,
   });
@@ -145,6 +151,7 @@ it('rejects out-of-range input and persists balance overflow as a business rejec
     status: 'PROCESSED',
     balance: maximum,
   });
+
   const overflow = command(wallet, { kind: 'WIN', money: money('0.01') });
   const result = await processWager(overflow);
   expect(result).toMatchObject({
@@ -181,6 +188,7 @@ it('maps conflicting wallet creation across independent connections', async () =
       }),
     ),
   );
+
   const successes = results.filter((result) => result.status === 'fulfilled');
   expect(successes).toHaveLength(1);
   for (const result of results)
@@ -197,9 +205,11 @@ it('deduplicates 50 simultaneous bets and replays the original balance across pr
   const results = await Promise.all(
     Array.from({ length: 50 }, (_, i) => processWager(bet, i % 3)),
   );
+
   expect(results.filter((result) => !result.idempotentReplay)).toHaveLength(1);
   expect(new Set(results.map((result) => result.transactionId)).size).toBe(1);
   await reconciled(wallet.walletId, '80.00', 2, 2n);
+
   const original = results[0];
   const em = instances[0].em.fork();
   expect(await em.count(WagerRecord, { walletId: wallet.walletId })).toBe(2);
@@ -209,6 +219,7 @@ it('deduplicates 50 simultaneous bets and replays the original balance across pr
       eventType: 'WagerTransactionProcessed',
     }),
   ).toBe(1);
+
   await processWager(command(wallet, { kind: 'WIN', money: money('5.00') }));
   await expect(processWager(bet)).resolves.toEqual({
     ...original,
@@ -250,6 +261,7 @@ it('resolves unique-key collisions across wallets after rollback', async () => {
   expect(
     results.filter((result) => result.status === 'fulfilled'),
   ).toHaveLength(1);
+
   for (const [i, result] of results.entries()) {
     if (result.status === 'rejected')
       expect(result.reason).toMatchObject({
@@ -279,6 +291,7 @@ it('rejects one of two competing debits; LOSS records a result without changing 
     failureCode: 'INSUFFICIENT_FUNDS',
     balance: money('20.00'),
   });
+
   const loss = await processWager(command(wallet, { kind: 'LOSS' }));
   expect(loss.status).toBe('PROCESSED');
   const em = instances[0].em.fork();
@@ -302,6 +315,7 @@ it('processes another wallet while the first wallet row is locked', async () => 
   const locker = instances[0].em.fork();
   await locker.begin();
   let timer: ReturnType<typeof setTimeout> | undefined;
+
   try {
     await locker.execute('SELECT id FROM wallets WHERE id = ? FOR UPDATE', [
       first.walletId,
@@ -321,6 +335,7 @@ it('processes another wallet while the first wallet row is locked', async () => 
     clearTimeout(timer);
     await locker.rollback();
   }
+
   await reconciled(first.walletId, '100.00', 1, 1n);
   await reconciled(second.walletId, '80.00', 2, 2n);
 });
@@ -342,6 +357,7 @@ it('records pending references and applies valid reversals once per kind', async
     }),
   ).toBe(1);
   await reconciled(wallet.walletId, '100.00', 1, 1n);
+
   const bet = command(wallet);
   await processWager(bet);
   const refund = command(wallet, {
@@ -386,6 +402,7 @@ it('does not let an unrelated wallet reserve a reversal of the right wallet', as
   await expect(
     processWager(command(other, reversal), 1),
   ).resolves.toMatchObject({ status: 'PENDING_REFERENCE' });
+
   await processWager(bet);
   await expect(processWager(command(owner, reversal))).resolves.toMatchObject({
     status: 'PROCESSED',
@@ -414,6 +431,7 @@ it('waits for a compatible pending target but rejects incompatible or terminal t
     status: 'REJECTED',
     failureCode: 'INVALID_REFERENCE',
   });
+
   const waiting = await processWager(command(wallet, rollback));
   expect(waiting.status).toBe('PENDING_REFERENCE');
   const em = instances[0].em.fork();
@@ -443,6 +461,7 @@ it('rejects mismatched wallet ownership, currency and reference without changing
   const wallet = await createWallet('100.00');
   const bet = command(wallet);
   await processWager(bet);
+
   await expect(
     processWager(command(wallet, { playerId: 'wrong-player' })),
   ).resolves.toMatchObject({
@@ -486,6 +505,7 @@ it('retries the entire command after a PostgreSQL serialization error', async ()
     END $$`);
   await em.execute(`CREATE TRIGGER retry_test_outbox BEFORE INSERT ON outbox_messages
     FOR EACH ROW EXECUTE FUNCTION retry_test_outbox()`);
+
   try {
     const result = await processWager(command(wallet));
     expect(result.status).toBe('PROCESSED');
@@ -509,6 +529,7 @@ it('rolls back the wager, balance, key and ledger when outbox insert fails', asy
     BEGIN RAISE EXCEPTION 'test outbox failure'; END $$`);
   await em.execute(`CREATE TRIGGER fail_test_outbox BEFORE INSERT ON outbox_messages
     FOR EACH ROW EXECUTE FUNCTION fail_test_outbox()`);
+
   try {
     await expect(processWager(bet)).rejects.toThrow('test outbox failure');
     expect(await em.count(WagerRecord, { walletId: wallet.walletId })).toBe(1);

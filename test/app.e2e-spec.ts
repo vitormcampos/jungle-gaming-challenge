@@ -3,24 +3,38 @@ import { INestApplication } from '@nestjs/common';
 import request from 'supertest';
 import { App } from 'supertest/types.js';
 import { AppModule } from './../src/app.module.js';
+import { OutboxRelay } from '../src/wagering/infrastructure/sqs/outbox-relay.js';
+import { WagerConsumer } from '../src/wagering/infrastructure/sqs/wager-consumer.js';
 
-describe('AppController (e2e)', () => {
+describe('Application wiring (e2e)', () => {
   let app: INestApplication<App>;
 
   beforeEach(async () => {
     const moduleFixture: TestingModule = await Test.createTestingModule({
       imports: [AppModule],
-    }).compile();
+    })
+      .overrideProvider(OutboxRelay)
+      .useValue({})
+      .overrideProvider(WagerConsumer)
+      .useValue({})
+      .compile();
 
     app = moduleFixture.createNestApplication();
     await app.init();
   });
 
-  it('/ (GET)', () => {
+  it('validates wallet IDs without contacting PostgreSQL or SQS', () => {
     return request(app.getHttpServer())
-      .get('/')
-      .expect(200)
-      .expect('Hello World!');
+      .get('/wallets/not-a-uuid')
+      .expect(400, { failureCode: 'INVALID_COMMAND' });
+  });
+
+  it('uses the same validation envelope for malformed JSON', () => {
+    return request(app.getHttpServer())
+      .post('/wallets')
+      .set('Content-Type', 'application/json')
+      .send('{')
+      .expect(400, { failureCode: 'INVALID_COMMAND' });
   });
 
   afterEach(async () => {

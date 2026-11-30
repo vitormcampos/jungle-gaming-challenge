@@ -39,6 +39,7 @@ export async function postgresTransaction<T>(
       ) {
         throw error;
       }
+
       await new Promise((resolve) => setTimeout(resolve, 10 * attempt));
     }
   }

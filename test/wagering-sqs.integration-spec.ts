@@ -1,0 +1,455 @@
+import { randomUUID } from 'node:crypto';
+import {
+  ChangeMessageVisibilityCommand,
+  DeleteMessageCommand,
+  GetQueueUrlCommand,
+  ReceiveMessageCommand,
+  SendMessageCommand,
+} from '@aws-sdk/client-sqs';
+import { MikroORM } from '@mikro-orm/postgresql';
+import { ConfigService } from '@nestjs/config';
+import {
+  PostgreSqlContainer,
+  type StartedPostgreSqlContainer,
+} from '@testcontainers/postgresql';
+import {
+  GenericContainer,
+  Wait,
+  type StartedTestContainer,
+} from 'testcontainers';
+import { validateEnvironment } from '../src/config/environment.js';
+import { CreateWallet } from '../src/wagering/application/create-wallet.js';
+import { ProcessWagerTransaction } from '../src/wagering/application/process-wager-transaction.js';
+import { postgresConfig } from '../db/postgres.config.js';
+import { OutboxRelay } from '../src/wagering/infrastructure/sqs/outbox-relay.js';
+import { WagerConsumer } from '../src/wagering/infrastructure/sqs/wager-consumer.js';
+import { WagerQueues } from '../src/wagering/infrastructure/sqs/wager-queues.js';
+
+let pg: StartedPostgreSqlContainer | undefined;
+let sqs: StartedTestContainer | undefined;
+let orm: MikroORM;
+let queues: WagerQueues;
+const money = (amount: string) => ({ amount, currency: 'BRL' });
+
+beforeAll(async () => {
+  pg = await new PostgreSqlContainer('postgres:16-alpine').start();
+  sqs = await new GenericContainer('ministackorg/ministack:1.5.45')
+    .withEnvironment({ SERVICES: 'sqs', PERSIST_STATE: '0' })
+    .withExposedPorts(4566)
+    .withWaitStrategy(Wait.forHttp('/_ministack/ready', 4566))
+    .start();
+
+  const databaseUrl = pg.getConnectionUri();
+  orm = await MikroORM.init(postgresConfig(databaseUrl));
+  await orm.migrator.up();
+
+  queues = new WagerQueues(
+    new ConfigService(
+      validateEnvironment({
+        NODE_ENV: 'test',
+        DATABASE_URL: databaseUrl,
+        AWS_ENDPOINT_URL: `http://${sqs.getHost()}:${sqs.getMappedPort(4566)}`,
+        AWS_ACCESS_KEY_ID: 'test',
+        AWS_SECRET_ACCESS_KEY: 'test',
+      }),
+    ),
+  );
+});
+
+afterAll(async () => {
+  queues?.onApplicationShutdown();
+
+  try {
+    await orm?.close();
+  } finally {
+    await Promise.all([pg?.stop(), sqs?.stop()]);
+  }
+});
+
+const open = () =>
+  new CreateWallet(orm.em).execute({
+    playerId: randomUUID(),
+    openingBalance: money('100.00'),
+  });
+const consumer = () =>
+  new WagerConsumer(queues, new ProcessWagerTransaction(orm.em));
+
+async function send(body: object, walletId: string) {
+  await queues.client.send(
+    new SendMessageCommand({
+      QueueUrl: await queues.commandUrl(),
+      MessageBody: JSON.stringify(body),
+      MessageGroupId: walletId,
+      MessageDeduplicationId: randomUUID(),
+    }),
+  );
+}
+
+it('commits Inbox with finance and a restarted consumer acks redelivery', async () => {
+  const wallet = await open();
+  const envelope = {
+    version: 1,
+    messageId: randomUUID(),
+    idempotencyKey: randomUUID(),
+    payload: {
+      walletId: wallet.walletId,
+      playerId: wallet.playerId,
+      providerId: 'ministack',
+      gameId: 'g',
+      roundId: 'r',
+      externalTransactionId: randomUUID(),
+      kind: 'BET',
+      money: money('80.00'),
+    },
+  };
+  await send(envelope, wallet.walletId);
+
+  const originalSend = queues.client.send.bind(queues.client);
+  let receipt: string | undefined;
+  const crash = vi
+    .spyOn(queues.client, 'send')
+    .mockImplementationOnce(originalSend)
+    .mockImplementationOnce(async (command) => {
+      if (!(command instanceof DeleteMessageCommand))
+        throw new Error('expected DeleteMessage');
+      receipt = command.input.ReceiptHandle;
+      throw new Error('simulated crash after commit');
+    });
+
+  try {
+    await expect(consumer().receiveOnce()).rejects.toThrow('simulated crash');
+  } finally {
+    crash.mockRestore();
+  }
+
+  const em = orm.em.fork();
+  expect(
+    await em.execute(
+      'SELECT message_id FROM inbox_messages WHERE message_id = ?',
+      [envelope.messageId],
+    ),
+  ).toEqual([{ message_id: envelope.messageId }]);
+
+  // Simulate expiration of the dead worker's visibility timeout without waiting 60 seconds.
+  await queues.client.send(
+    new ChangeMessageVisibilityCommand({
+      QueueUrl: await queues.commandUrl(),
+      ReceiptHandle: receipt,
+      VisibilityTimeout: 0,
+    }),
+  );
+  await consumer().receiveOnce(1);
+
+  await send(
+    { ...envelope, payload: { ...envelope.payload, money: money('1.00') } },
+    randomUUID(),
+  );
+  for (let i = 0; i < 6; i++) await consumer().receiveOnce();
+
+  expect(
+    await em.execute(
+      `SELECT balance::text, version::text,
+    (SELECT sum(CASE direction WHEN 'DEBIT' THEN -amount ELSE amount END)::text FROM wallet_ledger_entries WHERE wallet_id = wallets.id) AS ledger,
+    (SELECT count(*)::text FROM wallet_ledger_entries WHERE wallet_id = wallets.id) AS entries FROM wallets WHERE id = ?`,
+      [wallet.walletId],
+    ),
+  ).toEqual([
+    { balance: '20.00', version: '2', ledger: '20.00', entries: '2' },
+  ]);
+});
+
+it('rolls Inbox back on infrastructure failure and later commits and acks a business rejection', async () => {
+  const wallet = await open();
+  const command = {
+    version: 1,
+    messageId: randomUUID(),
+    idempotencyKey: randomUUID(),
+    payload: {
+      walletId: wallet.walletId,
+      playerId: wallet.playerId,
+      providerId: 'ministack',
+      gameId: 'g',
+      roundId: 'r',
+      externalTransactionId: randomUUID(),
+      kind: 'BET',
+      money: money('120.00'),
+    },
+  };
+  await send(command, wallet.walletId);
+
+  const em = orm.em.fork();
+  await em.execute(
+    `CREATE FUNCTION integration_break_rejection() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'temporary outage'; END; $$`,
+  );
+  await em.execute(
+    `CREATE TRIGGER integration_break_rejection BEFORE INSERT ON outbox_messages FOR EACH STATEMENT EXECUTE FUNCTION integration_break_rejection()`,
+  );
+
+  try {
+    await consumer().receiveOnce(1);
+    expect(
+      await em.execute(
+        'SELECT message_id FROM inbox_messages WHERE message_id = ?',
+        [command.messageId],
+      ),
+    ).toEqual([]);
+    expect(
+      await em.execute(
+        'SELECT status FROM wager_transactions WHERE external_transaction_id = ?',
+        [command.payload.externalTransactionId],
+      ),
+    ).toEqual([]);
+  } finally {
+    await em.execute(
+      'DROP TRIGGER integration_break_rejection ON outbox_messages',
+    );
+    await em.execute('DROP FUNCTION integration_break_rejection()');
+  }
+
+  await vi.waitFor(
+    async () => {
+      await consumer().receiveOnce();
+      expect(
+        await em.execute(
+          'SELECT message_id FROM inbox_messages WHERE message_id = ?',
+          [command.messageId],
+        ),
+      ).toHaveLength(1);
+    },
+    { timeout: 6000, interval: 250 },
+  );
+
+  expect(
+    await em.execute(
+      'SELECT status, failure_code FROM wager_transactions WHERE external_transaction_id = ?',
+      [command.payload.externalTransactionId],
+    ),
+  ).toEqual([{ status: 'REJECTED', failure_code: 'INSUFFICIENT_FUNDS' }]);
+  expect(
+    await em.execute(
+      'SELECT message_id FROM inbox_messages WHERE message_id = ?',
+      [command.messageId],
+    ),
+  ).toHaveLength(1);
+  expect(
+    await em.execute(
+      `SELECT balance::text, version::text,
+    (SELECT sum(CASE direction WHEN 'DEBIT' THEN -amount ELSE amount END)::text FROM wallet_ledger_entries WHERE wallet_id = wallets.id) AS ledger FROM wallets WHERE id = ?`,
+      [wallet.walletId],
+    ),
+  ).toEqual([{ balance: '100.00', version: '1', ledger: '100.00' }]);
+});
+
+it('redrives malformed messages to the configured FIFO DLQ', async () => {
+  const tag = randomUUID();
+  await send({ version: 99, messageId: tag }, tag);
+  for (let i = 0; i < 7; i++) await consumer().receiveOnce();
+
+  const { QueueUrl } = await queues.client.send(
+    new GetQueueUrlCommand({ QueueName: 'wager-transactions-dlq.fifo' }),
+  );
+  const { Messages } = await queues.client.send(
+    new ReceiveMessageCommand({
+      QueueUrl,
+      WaitTimeSeconds: 2,
+      MaxNumberOfMessages: 10,
+    }),
+  );
+  expect(Messages?.some((message) => message.Body?.includes(tag))).toBe(true);
+});
+
+it('stops polling on shutdown and drains a financial command already in flight', async () => {
+  const wallet = await open();
+  const messageId = randomUUID();
+  await send(
+    {
+      version: 1,
+      messageId,
+      idempotencyKey: randomUUID(),
+      payload: {
+        walletId: wallet.walletId,
+        playerId: wallet.playerId,
+        providerId: 'ministack',
+        gameId: 'g',
+        roundId: 'r',
+        externalTransactionId: randomUUID(),
+        kind: 'BET',
+        money: money('20.00'),
+      },
+    },
+    wallet.walletId,
+  );
+  const blocker = orm.em.fork();
+  await blocker.begin();
+  const processor = new ProcessWagerTransaction(orm.em);
+  const execute = vi.spyOn(processor, 'execute');
+  const worker = new WagerConsumer(queues, processor);
+  let shutdown: Promise<void> | undefined;
+
+  try {
+    await blocker.execute('SELECT id FROM wallets WHERE id = ? FOR UPDATE', [
+      wallet.walletId,
+    ]);
+    worker.onApplicationBootstrap();
+    await vi.waitFor(() => expect(execute).toHaveBeenCalledTimes(1));
+
+    let drained = false;
+    shutdown = worker.beforeApplicationShutdown().then(() => {
+      drained = true;
+    });
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(drained).toBe(false);
+  } finally {
+    await blocker.rollback();
+    await (shutdown ?? worker.beforeApplicationShutdown());
+  }
+
+  const { Messages } = await queues.client.send(
+    new ReceiveMessageCommand({ QueueUrl: await queues.commandUrl() }),
+  );
+  expect(Messages ?? []).toHaveLength(0);
+
+  const em = orm.em.fork();
+  expect(
+    await em.execute(
+      'SELECT message_id FROM inbox_messages WHERE message_id = ?',
+      [messageId],
+    ),
+  ).toHaveLength(1);
+  expect(
+    await em.execute(
+      `SELECT balance::text, version::text,
+    (SELECT sum(CASE direction WHEN 'DEBIT' THEN -amount ELSE amount END)::text FROM wallet_ledger_entries WHERE wallet_id = wallets.id) AS ledger FROM wallets WHERE id = ?`,
+      [wallet.walletId],
+    ),
+  ).toEqual([{ balance: '80.00', version: '2', ledger: '80.00' }]);
+});
+
+async function drainEvents() {
+  const QueueUrl = await queues.eventUrl();
+  const result: Array<Record<string, unknown>> = [];
+
+  for (;;) {
+    const { Messages } = await queues.client.send(
+      new ReceiveMessageCommand({ QueueUrl, MaxNumberOfMessages: 10 }),
+    );
+    if (!Messages?.length) return result;
+
+    for (const message of Messages) {
+      result.push(JSON.parse(message.Body!) as Record<string, unknown>);
+      await queues.client.send(
+        new DeleteMessageCommand({
+          QueueUrl,
+          ReceiptHandle: message.ReceiptHandle,
+        }),
+      );
+    }
+  }
+}
+
+it('publishes committed rows with two competing relays and no duplicates under active leases', async () => {
+  const em = orm.em.fork();
+  await em.execute(
+    `UPDATE outbox_messages SET available_at = now() + interval '1 day' WHERE published_at IS NULL`,
+  );
+  const wallet = await open();
+  const first = new OutboxRelay(orm.em, queues);
+  await using secondOrm = await MikroORM.init(
+    postgresConfig(pg!.getConnectionUri()),
+  );
+  const second = new OutboxRelay(secondOrm.em, queues);
+
+  expect(
+    await Promise.all([first.publishOnce(), second.publishOnce()]),
+  ).toEqual([true, true]);
+  expect(await first.publishOnce()).toBe(false);
+
+  const messages = await drainEvents();
+  expect(messages).toHaveLength(2);
+  expect(messages).toEqual(
+    expect.arrayContaining([
+      expect.objectContaining({
+        eventType: 'WalletBalanceChanged',
+        aggregateId: wallet.walletId,
+        version: 1,
+        correlationId: expect.any(String),
+        payload: expect.objectContaining({ balance: money('100.00') }),
+      }),
+      expect.objectContaining({
+        eventType: 'WagerTransactionProcessed',
+        version: 1,
+        correlationId: expect.any(String),
+      }),
+    ]),
+  );
+
+  for (const event of messages) {
+    expect(
+      await em.execute(
+        'SELECT attempts FROM outbox_messages WHERE event_id = ? AND published_at IS NOT NULL',
+        [event.eventId],
+      ),
+    ).toEqual([{ attempts: 1 }]);
+  }
+});
+
+it('backs off on broker failure and republishes the same eventId after a post-send crash', async () => {
+  await open();
+  const em = orm.em.fork();
+  const relay = new OutboxRelay(orm.em, queues);
+  const missing = vi
+    .spyOn(queues, 'eventUrl')
+    .mockResolvedValueOnce(`${await queues.eventUrl()}-missing`);
+  try {
+    expect(await relay.publishOnce()).toBe(true);
+  } finally {
+    missing.mockRestore();
+  }
+
+  const [retry] = await em.execute<
+    { event_id: string; attempts: number }[]
+  >(`SELECT event_id, attempts FROM outbox_messages
+    WHERE published_at IS NULL AND attempts = 1 AND lease_token IS NULL AND available_at > now()`);
+  expect(retry?.attempts).toBe(1);
+  expect(await drainEvents()).toHaveLength(0);
+
+  await em.execute(
+    `UPDATE outbox_messages SET available_at = now() - interval '1 hour' WHERE event_id = ?`,
+    [retry.event_id],
+  );
+  await em.execute(
+    `CREATE FUNCTION integration_break_mark() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'simulated post-send crash'; END; $$`,
+  );
+  await em.execute(
+    `CREATE TRIGGER integration_break_mark BEFORE UPDATE OF published_at ON outbox_messages FOR EACH STATEMENT EXECUTE FUNCTION integration_break_mark()`,
+  );
+
+  try {
+    await expect(relay.publishOnce()).rejects.toThrow(
+      'simulated post-send crash',
+    );
+  } finally {
+    await em.execute('DROP TRIGGER integration_break_mark ON outbox_messages');
+    await em.execute('DROP FUNCTION integration_break_mark()');
+  }
+
+  const [original] = await drainEvents();
+  expect(original.eventId).toBe(retry.event_id);
+
+  const restarted = new OutboxRelay(orm.em, queues);
+  expect(await restarted.publishOnce()).toBe(true); // Publishes the other opening event, not the leased one.
+  expect(await restarted.publishOnce()).toBe(false);
+
+  await em.execute(
+    `UPDATE outbox_messages SET lease_until = now() - interval '1 second' WHERE event_id = ?`,
+    [retry.event_id],
+  );
+  expect(await restarted.publishOnce()).toBe(true);
+  expect(await drainEvents()).toContainEqual(original);
+  expect(
+    await em.execute(
+      'SELECT attempts FROM outbox_messages WHERE event_id = ? AND published_at IS NOT NULL',
+      [retry.event_id],
+    ),
+  ).toEqual([{ attempts: 3 }]);
+});

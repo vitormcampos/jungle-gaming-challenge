@@ -1,6 +1,10 @@
 import { randomUUID } from 'node:crypto';
 import { EntityManager } from '@mikro-orm/postgresql';
 import { Inject, Injectable } from '@nestjs/common';
+import {
+  postgresTransaction,
+  violatedConstraint,
+} from '../../../db/postgres-transaction.js';
 import { Wallet } from '../domain/entities/wallet.entity.js';
 import { WalletLedgerEntry } from '../domain/entities/wallet-ledger-entry.entity.js';
 import { WagerTransaction } from '../domain/entities/wager-transaction.entity.js';
@@ -16,10 +20,6 @@ import {
   recordEvent,
   recordLedger,
 } from '../infrastructure/persistence/financial-records.js';
-import {
-  postgresTransaction,
-  violatedConstraint,
-} from '../infrastructure/persistence/postgres-transaction.js';
 import { WageringError } from './wagering-error.js';
 import type { CreateWalletCommand, WalletResult } from './wagering.types.js';
 
@@ -31,14 +31,17 @@ export class CreateWallet {
     const openingBalance = Money.from(command.openingBalance);
     if (exceedsWageringMoneyLimit(openingBalance))
       throw new WageringError('AMOUNT_OUT_OF_RANGE');
+
     const wallet = Wallet.open({
       id: randomUUID(),
       playerId: command.playerId,
       openingBalance,
     });
+
     try {
       return await postgresTransaction(this.em, async (em) => {
         const now = new Date();
+
         em.create(WalletRecord, {
           id: wallet.id,
           playerId: wallet.playerId,
@@ -48,8 +51,10 @@ export class CreateWallet {
           createdAt: now,
           updatedAt: now,
         });
+
         if (wallet.balance.isPositive())
           this.recordOpening(em, wallet, command, now);
+
         return {
           walletId: wallet.id,
           playerId: wallet.playerId,
@@ -83,7 +88,9 @@ export class CreateWallet {
       balanceAfter: wallet.balance,
     });
     if (!entry) throw new Error('Positive opening must produce a ledger entry');
+
     opening.markProcessed();
+
     em.create(WagerRecord, {
       id: opening.id,
       walletId: wallet.id,
@@ -96,11 +103,13 @@ export class CreateWallet {
       updatedAt: now,
     });
     recordLedger(em, entry, now);
+
     const metadata = {
       correlationId: command.correlationId ?? opening.id,
       causationId: command.causationId,
       occurredAt: now,
     };
+
     recordEvent(
       em,
       new WagerTransactionProcessed(

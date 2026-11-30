@@ -1,17 +1,29 @@
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
 import { MikroORM } from '@mikro-orm/postgresql';
 import { PostgreSqlContainer } from '@testcontainers/postgresql';
+import { postgresConfig } from '../db/postgres.config.js';
 import { Money } from '../src/wagering/domain/value-objects/money.js';
 import { WalletRecord } from '../src/wagering/infrastructure/persistence/entities/wallet-record.entity.js';
-import { postgresConfig } from '../src/wagering/infrastructure/persistence/postgres.config.js';
+
+const exec = promisify(execFile);
 
 it('runs reversible migrations and enforces PostgreSQL constraints', async () => {
   const container = await new PostgreSqlContainer('postgres:16-alpine').start();
+
   try {
-    const orm = await MikroORM.init(
-      postgresConfig(container.getConnectionUri()),
-    );
+    const databaseUrl = container.getConnectionUri();
+    const migrate = (direction: 'up' | 'down') =>
+      exec('bun', ['--no-env-file', 'run', `migration:${direction}`], {
+        env: { ...process.env, DATABASE_URL: databaseUrl },
+      });
+
+    await migrate('up');
+    const orm = await MikroORM.init(postgresConfig(databaseUrl));
+
     try {
-      await orm.migrator.up();
+      await expect(orm.migrator.up()).resolves.toEqual([]);
+
       const em = orm.em.fork();
       const id = crypto.randomUUID();
       const record = em.create(WalletRecord, {
@@ -25,6 +37,7 @@ it('runs reversible migrations and enforces PostgreSQL constraints', async () =>
       });
       await em.flush();
       em.clear();
+
       const loaded = await em.findOneOrFail(WalletRecord, id);
       expect(
         Money.from({
@@ -33,6 +46,7 @@ it('runs reversible migrations and enforces PostgreSQL constraints', async () =>
         }).toString(),
       ).toBe(record.balance);
       expect(loaded.version).toBe(1n);
+
       await expect(
         em.execute('UPDATE wallets SET balance = -0.01'),
       ).rejects.toMatchObject({ code: '23514' });
@@ -57,6 +71,7 @@ it('runs reversible migrations and enforces PostgreSQL constraints', async () =>
           [crypto.randomUUID()],
         ),
       ).rejects.toMatchObject({ code: '23505' });
+
       const inboxInsert =
         'INSERT INTO inbox_messages VALUES (?, ?, ?, now(), now())';
       const inboxMessage = ['consumer', 'message-id', 'a'.repeat(64)];
@@ -64,6 +79,7 @@ it('runs reversible migrations and enforces PostgreSQL constraints', async () =>
       await expect(em.execute(inboxInsert, inboxMessage)).rejects.toMatchObject(
         { code: '23505' },
       );
+
       const indexes = await em.execute<
         { indexname: string }[]
       >(`SELECT indexname FROM pg_indexes
@@ -78,10 +94,12 @@ it('runs reversible migrations and enforces PostgreSQL constraints', async () =>
           'outbox_pending_idx',
         ]),
       );
-      await orm.migrator.down();
+
+      await migrate('down');
       expect(
         await em.execute("SELECT to_regclass('wallets') AS table_name"),
       ).toEqual([{ table_name: null }]);
+
       await orm.migrator.up();
       expect(await em.fork().count(WalletRecord)).toBe(0);
     } finally {

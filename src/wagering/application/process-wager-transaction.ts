@@ -1,10 +1,11 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import {
   EntityManager,
   LockMode,
   type InferEntity,
 } from '@mikro-orm/postgresql';
 import { Inject, Injectable } from '@nestjs/common';
+import { postgresTransaction } from '../../../db/postgres-transaction.js';
 import {
   CurrencyMismatchError,
   WagerRuleError,
@@ -28,7 +29,6 @@ import {
   recordLedger,
   restoreWager,
 } from '../infrastructure/persistence/financial-records.js';
-import { postgresTransaction } from '../infrastructure/persistence/postgres-transaction.js';
 import { wagerPayloadHash } from './wager-payload-hash.js';
 import { WageringError } from './wagering-error.js';
 import type {
@@ -42,6 +42,7 @@ const COLLISION_CONSTRAINTS = [
   'wagers_provider_external_unique',
   'wagers_active_reversal_unique',
 ];
+const CONSUMER_NAME = 'wager-transactions-v1';
 const UUID = /^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/i;
 const REFERENCE_TTL_MS = 24 * 60 * 60 * 1000;
 
@@ -51,13 +52,23 @@ type WagerRow = InferEntity<typeof WagerRecord>;
 export class ProcessWagerTransaction {
   constructor(@Inject(EntityManager) private readonly em: EntityManager) {}
 
-  async execute(command: ProcessWagerCommand): Promise<WagerResult> {
+  execute(command: ProcessWagerCommand): Promise<WagerResult>;
+  execute(
+    command: ProcessWagerCommand,
+    messageId: string,
+  ): Promise<WagerResult | null>;
+  async execute(
+    command: ProcessWagerCommand,
+    messageId?: string,
+  ): Promise<WagerResult | null> {
     if (!command.idempotencyKey?.trim() || !UUID.test(command.walletId)) {
       throw new WageringError('INVALID_COMMAND');
     }
+
     const money = Money.from(command.money);
     if (exceedsWageringMoneyLimit(money))
       throw new WageringError('AMOUNT_OUT_OF_RANGE');
+
     const input = {
       ...command,
       walletId: command.walletId.toLowerCase(),
@@ -70,6 +81,32 @@ export class ProcessWagerTransaction {
       this.em,
       async (em) => {
         const wager = WagerTransaction.create({ ...input, id, money });
+
+        if (messageId !== undefined) {
+          const inboxHash = createHash('sha256')
+            .update(JSON.stringify([payloadHash, input.idempotencyKey]))
+            .digest('hex');
+
+          const inserted = await em.execute<{ message_id: string }[]>(
+            `
+            INSERT INTO inbox_messages (consumer_name, message_id, payload_hash, received_at, processed_at)
+            VALUES (?, ?, ?, now(), now()) ON CONFLICT (consumer_name, message_id) DO NOTHING
+            RETURNING message_id
+          `,
+            [CONSUMER_NAME, messageId, inboxHash],
+          );
+
+          if (!inserted.length) {
+            const [existing] = await em.execute<{ payload_hash: string }[]>(
+              'SELECT payload_hash FROM inbox_messages WHERE consumer_name = ? AND message_id = ?',
+              [CONSUMER_NAME, messageId],
+            );
+            if (existing?.payload_hash !== inboxHash)
+              throw new WageringError('INBOX_PAYLOAD_CONFLICT');
+            return null;
+          }
+        }
+
         const replay = await this.findReplay(em, input, payloadHash);
         if (replay) return replay;
 
@@ -77,6 +114,7 @@ export class ProcessWagerTransaction {
           lockMode: LockMode.PESSIMISTIC_WRITE,
         });
         if (!row) throw new WageringError('WALLET_NOT_FOUND');
+
         // A competing submission may have committed while we waited for the wallet.
         const replayAfterLock = await this.findReplay(em, input, payloadHash);
         if (replayAfterLock) return replayAfterLock;
@@ -88,6 +126,7 @@ export class ProcessWagerTransaction {
         const now = new Date();
         let reference: WagerRow | null = null;
         let entry: WalletLedgerEntry | undefined;
+
         try {
           if (wager.playerId !== wallet.playerId)
             throw new WagerRuleError(
@@ -96,8 +135,10 @@ export class ProcessWagerTransaction {
             );
           if (wager.money.currency !== wallet.currency)
             throw new CurrencyMismatchError();
+
           reference = await this.findReference(em, wager, input);
           const target = reference ? restoreWager(reference) : undefined;
+
           if (wager.requiresReference() && !target?.isTerminal()) {
             if (target) wager.validateReferenceTarget(target);
             wager.markPendingReference();
@@ -113,6 +154,7 @@ export class ProcessWagerTransaction {
             error instanceof CurrencyMismatchError
           ))
             throw error;
+
           wager.markRejected(
             error instanceof CurrencyMismatchError
               ? 'CURRENCY_MISMATCH'
@@ -143,6 +185,7 @@ export class ProcessWagerTransaction {
           ...(wager.failureCode ? { failureCode: wager.failureCode } : {}),
         };
         const pending = wager.status === 'PENDING_REFERENCE';
+
         em.create(WagerRecord, {
           id: wager.id,
           walletId: wallet.id,
@@ -172,6 +215,7 @@ export class ProcessWagerTransaction {
         this.bindKey(em, input, wager.id);
         if (entry) recordLedger(em, entry, now);
         this.recordEvents(em, input, wager, wallet, now, entry);
+
         return { ...snapshot, idempotentReplay: false };
       },
       COLLISION_CONSTRAINTS,
@@ -198,7 +242,9 @@ export class ProcessWagerTransaction {
       throw new WageringError('TRANSACTION_ID_CONFLICT');
     if (!existing.responseSnapshot)
       throw new Error('Wager is missing its original response snapshot');
+
     if (!key) this.bindKey(em, input, existing.id);
+
     return { ...existing.responseSnapshot, idempotentReplay: true };
   }
 
@@ -221,6 +267,7 @@ export class ProcessWagerTransaction {
   ): Promise<WagerRow | null> {
     const referenceId = wager.referenceExternalTransactionId;
     if (!referenceId) return null;
+
     if (wager.requiresReference()) {
       const previous = await em.findOne(WagerRecord, {
         providerId: input.providerId,
@@ -235,6 +282,7 @@ export class ProcessWagerTransaction {
           'A reversal of this kind already exists',
         );
     }
+
     return em.findOne(WagerRecord, {
       providerId: input.providerId,
       externalTransactionId: referenceId,
@@ -256,6 +304,7 @@ export class ProcessWagerTransaction {
       causationId: input.causationId,
       occurredAt: now,
     };
+
     if (wager.status === 'PROCESSED')
       recordEvent(em, new WagerTransactionProcessed(metadata, wager), now);
     else if (wager.status === 'REJECTED')
@@ -267,6 +316,7 @@ export class ProcessWagerTransaction {
         now,
       );
     else throw new Error('Unexpected wager status after processing');
+
     if (entry)
       recordEvent(
         em,
