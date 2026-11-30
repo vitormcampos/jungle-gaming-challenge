@@ -14,12 +14,12 @@
     "start:debug": "nest start --debug --watch --exec bun",
     "start:prod": "bun dist/src/main.js",
     "lint": "oxlint --type-aware db/ src/ test/",
-    "test": "vitest run",
-    "test:watch": "vitest",
-    "test:cov": "vitest run --coverage",
-    "test:debug": "vitest --inspect-brk --no-file-parallelism",
-    "test:e2e": "vitest run --config ./vitest.config.e2e.ts",
-    "test:integration": "vitest run --config ./vitest.config.integration.ts",
+    "test": "bun --no-env-file test ./src --timeout 5000",
+    "test:watch": "bun --no-env-file test ./src --watch --timeout 5000",
+    "test:cov": "bun --no-env-file test ./src --coverage --timeout 5000",
+    "test:debug": "bun --no-env-file --inspect-brk test ./src",
+    "test:e2e": "bun --no-env-file test ./test/*.e2e-spec.ts --isolate --timeout 15000",
+    "test:integration": "bun --no-env-file test ./test/*.integration-spec.ts --isolate --timeout 120000",
     "migration:up": "bun db/migrate.ts up",
     "migration:down": "bun db/migrate.ts down"
   },
@@ -48,15 +48,13 @@
     "@types/express": "^5.0.0",
     "@types/node": "^24.0.0",
     "@types/supertest": "^7.0.0",
-    "@vitest/coverage-v8": "^4.1.2",
+    "bun-types": "^1.4.5",
     "oxlint": "^1.58.0",
     "oxlint-tsgolint": "^7.0.2001",
     "prettier": "^3.4.2",
     "source-map-support": "^0.5.21",
     "supertest": "^7.0.0",
     "testcontainers": "^12.2.2",
-    "typescript": "^6.0.2",
-    "vite": "^8.0.0",
-    "vitest": "^4.1.2"
+    "typescript": "^6.0.2"
   }
 }

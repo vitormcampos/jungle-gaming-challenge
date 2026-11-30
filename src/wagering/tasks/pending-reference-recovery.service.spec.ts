@@ -37,7 +37,8 @@ describe('PendingReferenceRecoveryService scheduling', () => {
     service.onApplicationBootstrap();
     expect(processDue).toHaveBeenCalledTimes(1);
 
-    await vi.advanceTimersByTimeAsync(3_000);
+    vi.advanceTimersByTime(3_000);
+    await Promise.resolve();
     expect(processDue).toHaveBeenCalledTimes(1);
 
     let shutdownComplete = false;

@@ -12,6 +12,7 @@ import { HealthModule } from './health/health.module.js';
   imports: [
     ConfigModule.forRoot({
       isGlobal: true,
+      ignoreEnvFile: process.env.NODE_ENV === 'test',
       validate: validateEnvironment,
     }),
     ScheduleModule.forRoot(),

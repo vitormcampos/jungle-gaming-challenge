@@ -28,7 +28,9 @@ describe('WageringHttpFilter', () => {
     );
 
     expect(response.status).toHaveBeenCalledWith(400);
-    expect(response.json).toHaveBeenCalledWith({ failureCode: 'INVALID_COMMAND' });
+    expect(response.json).toHaveBeenCalledWith({
+      failureCode: 'INVALID_COMMAND',
+    });
     expect(warn).toHaveBeenCalledWith(
       'http_request_failed',
       expect.objectContaining({

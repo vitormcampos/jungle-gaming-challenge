@@ -39,7 +39,9 @@ describe('WagerMetrics', () => {
     expect(result.body).toContain(
       'wager_transactions_total{status="REJECTED",source="sqs"} 1',
     );
-    expect(result.body).toContain('wager_duplicates_total{source="idempotency"} 1');
+    expect(result.body).toContain(
+      'wager_duplicates_total{source="idempotency"} 1',
+    );
     expect(result.body).toContain('wager_reconciliation_mismatches_total 1');
     expect(result.body).toContain(
       'wager_retries_total{component="outbox_relay"} 1',
@@ -48,7 +50,9 @@ describe('WagerMetrics', () => {
       'wager_database_lock_conflicts_total{sqlstate="40P01"} 1',
     );
     expect(result.body).toContain('wager_outbox_unpublished_messages 3');
-    expect(result.body).toContain('wager_outbox_oldest_unpublished_age_seconds 12.5');
+    expect(result.body).toContain(
+      'wager_outbox_oldest_unpublished_age_seconds 12.5',
+    );
     expect(result.body).toContain('wager_pending_reference_transactions 2');
     expect(result.body).toContain('wager_sqs_dlq_messages 4');
     expect(result.body).not.toMatch(/walletId|providerId|transactionId|25\.00/);

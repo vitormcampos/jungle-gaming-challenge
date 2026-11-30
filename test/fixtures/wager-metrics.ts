@@ -1,4 +1,4 @@
-import { vi } from 'vitest';
+import { vi } from 'bun:test';
 import type { WagerMetrics } from '../../src/wagering/observability/wager-metrics.service.js';
 
 /** Explicit financial-path metrics double; no operational collectors or network calls. */

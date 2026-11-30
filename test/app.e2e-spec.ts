@@ -52,7 +52,9 @@ describe('Application wiring (e2e)', () => {
       postgres: { status: 'down', message: 'PostgreSQL unavailable' },
       sqs: { status: 'down', message: 'SQS unavailable' },
     });
-    expect(JSON.stringify(response.body)).not.toMatch(/smoke\.invalid|127\.0\.0\.1/);
+    expect(JSON.stringify(response.body)).not.toMatch(
+      /smoke\.invalid|127\.0\.0\.1/,
+    );
   });
 
   it('exposes Prometheus metrics without depending on the database or SQS', () => {
