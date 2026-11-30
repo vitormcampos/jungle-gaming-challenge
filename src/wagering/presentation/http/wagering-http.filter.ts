@@ -2,6 +2,7 @@ import { DriverException } from '@mikro-orm/core';
 import {
   BadRequestException,
   Catch,
+  Logger,
   type ArgumentsHost,
   type ExceptionFilter,
 } from '@nestjs/common';
@@ -11,13 +12,17 @@ import { DomainError } from '../../domain/domain-error.js';
 
 @Catch(BadRequestException, WageringError, DomainError, DriverException)
 export class WageringHttpFilter implements ExceptionFilter {
+  private readonly logger = new Logger(WageringHttpFilter.name);
   catch(
     error: BadRequestException | WageringError | DomainError | DriverException,
     host: ArgumentsHost,
   ): void {
-    const response = host.switchToHttp().getResponse<Response>();
+    const http = host.switchToHttp();
+    const response = http.getResponse<Response>();
+    const correlationId = response.get('X-Correlation-Id');
 
     if (error instanceof BadRequestException) {
+      this.logFailure(correlationId, 'INVALID_COMMAND', 400);
       response.status(400).json({ failureCode: 'INVALID_COMMAND' });
       return;
     }
@@ -39,8 +44,13 @@ export class WageringHttpFilter implements ExceptionFilter {
           'ETIMEDOUT',
         ].includes(code);
 
-      response.status(transient ? 503 : 500).json({
-        failureCode: transient ? 'TEMPORARILY_UNAVAILABLE' : 'INTERNAL_ERROR',
+      const statusCode = transient ? 503 : 500;
+      const failureCode = transient
+        ? 'TEMPORARILY_UNAVAILABLE'
+        : 'INTERNAL_ERROR';
+      this.logFailure(correlationId, failureCode, statusCode);
+      response.status(statusCode).json({
+        failureCode,
         ...(transient && { retryable: true }),
       });
       return;
@@ -58,8 +68,24 @@ export class WageringHttpFilter implements ExceptionFilter {
             ? 500
             : 400;
 
-    response
-      .status(status)
-      .json({ failureCode: status === 500 ? 'INTERNAL_ERROR' : failureCode });
+    const responseFailureCode =
+      status === 500 ? 'INTERNAL_ERROR' : failureCode;
+    this.logFailure(correlationId, responseFailureCode, status, error.name);
+    response.status(status).json({ failureCode: responseFailureCode });
+  }
+
+  private logFailure(
+    correlationId: string | undefined,
+    failureCode: string,
+    statusCode: number,
+    errorType?: string,
+  ) {
+    this.logger.warn('http_request_failed', {
+      event: 'http_request_failed',
+      correlationId,
+      failureCode,
+      statusCode,
+      errorType,
+    });
   }
 }

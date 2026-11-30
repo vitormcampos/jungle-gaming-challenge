@@ -16,6 +16,7 @@ export class WagerQueues implements OnApplicationShutdown {
   readonly client: SQSClient;
   private commands?: Promise<string>;
   private events?: Promise<string>;
+  private deadLetter?: Promise<string>;
   private readonly provision: boolean;
 
   constructor(
@@ -39,54 +40,107 @@ export class WagerQueues implements OnApplicationShutdown {
     });
   }
 
-  commandUrl(): Promise<string> {
-    return (this.commands ??= this.resolveCommands().catch((error: unknown) => {
-      this.commands = undefined;
-      throw error;
-    }));
+  commandUrl(signal?: AbortSignal): Promise<string> {
+    return (this.commands ??= this.resolveCommands(signal).catch(
+      (error: unknown) => {
+        this.commands = undefined;
+        throw error;
+      },
+    ));
   }
 
-  eventUrl(): Promise<string> {
+  eventUrl(signal?: AbortSignal): Promise<string> {
     return (this.events ??= this.resolve(
       this.config.get('integrationEventsQueueName'),
+      undefined,
+      signal,
     ).catch((error: unknown) => {
       this.events = undefined;
       throw error;
     }));
   }
 
-  private async resolveCommands(): Promise<string> {
-    const name = this.config.get('wageringQueueName');
-    if (!this.provision) return this.resolve(name);
+  deadLetterUrl(signal?: AbortSignal): Promise<string> {
+    return (this.deadLetter ??= this.resolve(
+      this.config.get('wageringDlqName'),
+      this.provision ? { FifoQueue: 'true' } : undefined,
+      signal,
+    ).catch((error: unknown) => {
+      this.deadLetter = undefined;
+      throw error;
+    }));
+  }
 
-    const dlq = await this.resolve(this.config.get('wageringDlqName'), {
-      FifoQueue: 'true',
-    });
+  async checkAvailability(signal: AbortSignal): Promise<void> {
+    const urls = await Promise.all([
+      this.commandUrl(signal),
+      this.deadLetterUrl(signal),
+      this.eventUrl(signal),
+    ]);
+    const results = await Promise.all(
+      urls.map((QueueUrl) =>
+        this.client.send(
+          new GetQueueAttributesCommand({
+            QueueUrl,
+            AttributeNames: ['QueueArn'],
+          }),
+          { abortSignal: this.requestSignal(signal) },
+        ),
+      ),
+    );
+    if (results.some(({ Attributes }) => !Attributes?.QueueArn))
+      throw new Error('SQS queue health check returned no ARN');
+  }
+
+  async deadLetterMessageCount(signal?: AbortSignal): Promise<number> {
+    const { Attributes } = await this.client.send(
+      new GetQueueAttributesCommand({
+        QueueUrl: await this.deadLetterUrl(signal),
+        AttributeNames: ['ApproximateNumberOfMessages'],
+      }),
+      { abortSignal: this.requestSignal(signal) },
+    );
+    const count = Number(Attributes?.ApproximateNumberOfMessages ?? '0');
+    if (!Number.isSafeInteger(count) || count < 0)
+      throw new Error('SQS returned an invalid dead-letter queue count');
+    return count;
+  }
+
+  private async resolveCommands(signal?: AbortSignal): Promise<string> {
+    const name = this.config.get('wageringQueueName');
+    if (!this.provision) return this.resolve(name, undefined, signal);
+
+    const dlq = await this.deadLetterUrl(signal);
     const { Attributes } = await this.client.send(
       new GetQueueAttributesCommand({
         QueueUrl: dlq,
         AttributeNames: ['QueueArn'],
       }),
-      { abortSignal: AbortSignal.timeout(5000) },
+      { abortSignal: this.requestSignal(signal) },
     );
     if (!Attributes?.QueueArn)
       throw new Error('SQS did not return the dead-letter queue ARN');
 
-    return this.resolve(name, {
-      FifoQueue: 'true',
-      VisibilityTimeout: String(VISIBILITY_SECONDS),
-      RedrivePolicy: JSON.stringify({
-        deadLetterTargetArn: Attributes.QueueArn,
-        maxReceiveCount: MAX_RECEIVES,
-      }),
-    });
+    return this.resolve(
+      name,
+      {
+        FifoQueue: 'true',
+        VisibilityTimeout: String(VISIBILITY_SECONDS),
+        RedrivePolicy: JSON.stringify({
+          deadLetterTargetArn: Attributes.QueueArn,
+          maxReceiveCount: MAX_RECEIVES,
+        }),
+      },
+      signal,
+    );
   }
 
   private async resolve(
     name: string,
     attributes?: Record<string, string>,
+    signal?: AbortSignal,
   ): Promise<string> {
-    const options = { abortSignal: AbortSignal.timeout(5000) };
+    const options = { abortSignal: this.requestSignal(signal) };
     const { QueueUrl } = this.provision
       ? await this.client.send(
           new CreateQueueCommand({ QueueName: name, Attributes: attributes }),
@@ -99,6 +153,11 @@ export class WagerQueues implements OnApplicationShutdown {
 
     if (!QueueUrl) throw new Error('SQS did not return a queue URL');
     return QueueUrl;
+  }
+
+  private requestSignal(signal?: AbortSignal): AbortSignal {
+    const timeout = AbortSignal.timeout(5000);
+    return signal ? AbortSignal.any([signal, timeout]) : timeout;
   }
 
   onApplicationShutdown(): void {

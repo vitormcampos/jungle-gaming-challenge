@@ -53,13 +53,18 @@ export class WageringController {
   ) {}
 
   @Post('wallets')
-  createWallet(@Body() value: unknown) {
+  createWallet(
+    @Body() value: unknown,
+    @Res({ passthrough: true }) response: Response,
+  ) {
+    const correlationId = randomUUID();
+    response.setHeader('X-Correlation-Id', correlationId);
     const body = objectInput(value);
 
     return this.create.execute({
       playerId: textInput(body.playerId),
       openingBalance: moneyInput(body.openingBalance),
-      correlationId: randomUUID(),
+      correlationId,
     });
   }
 

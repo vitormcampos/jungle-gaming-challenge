@@ -2,6 +2,7 @@ import {
   Inject,
   Injectable,
   Logger,
+  Optional,
   type BeforeApplicationShutdown,
   type OnApplicationBootstrap,
 } from '@nestjs/common';
@@ -9,6 +10,7 @@ import { ConfigService } from '@nestjs/config';
 import { SchedulerRegistry } from '@nestjs/schedule';
 import type { AppEnvironment } from '../../config/environment.js';
 import { ProcessWagerTransaction } from '../application/process-wager-transaction.js';
+import { WagerMetrics } from '../observability/wager-metrics.service.js';
 import {
   PendingReferenceClaimRepository,
   type PendingReferenceClaim,
@@ -32,6 +34,7 @@ export class PendingReferenceRecoveryService
     private readonly config: ConfigService<AppEnvironment, true>,
     @Inject(SchedulerRegistry)
     private readonly schedulerRegistry: SchedulerRegistry,
+    @Optional() @Inject(WagerMetrics) private readonly metrics?: WagerMetrics,
   ) {}
 
   onApplicationBootstrap(): void {
@@ -55,7 +58,7 @@ export class PendingReferenceRecoveryService
     );
 
     if (claimed.length > 0) {
-      this.logger.debug({
+      this.logger.debug('pending_reference_batch_claimed', {
         event: 'pending_reference_batch_claimed',
         claimed: claimed.length,
       });
@@ -77,7 +80,7 @@ export class PendingReferenceRecoveryService
         claim.leaseToken,
         now,
       );
-      this.logger.log({
+      this.logger.log('pending_reference_recovery', {
         event: 'pending_reference_recovery',
         transactionId: claim.transactionId,
         walletId: claim.walletId,
@@ -87,8 +90,9 @@ export class PendingReferenceRecoveryService
         outcome,
       });
     } catch (error) {
+      this.metrics?.recordRetry('pending_reference');
       // Let the lease expire so a transient failure can be retried later.
-      this.logger.warn({
+      this.logger.warn('pending_reference_retryable_failure', {
         event: 'pending_reference_retryable_failure',
         transactionId: claim.transactionId,
         walletId: claim.walletId,
@@ -117,7 +121,7 @@ export class PendingReferenceRecoveryService
       await this.processDue();
     } catch (error) {
       // Keep future scheduled ticks active; failed claims remain recoverable in PostgreSQL.
-      this.logger.error({
+      this.logger.error('pending_reference_worker_failed', {
         event: 'pending_reference_worker_failed',
         errorType: error instanceof Error ? error.name : 'unknown',
       });

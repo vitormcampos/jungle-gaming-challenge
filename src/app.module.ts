@@ -6,6 +6,7 @@ import { PostgreSqlDriver } from '@mikro-orm/postgresql';
 import { postgresConfig } from '../db/postgres.config.js';
 import { validateEnvironment } from './config/environment.js';
 import { WageringModule } from './wagering/wagering.module.js';
+import { HealthModule } from './health/health.module.js';
 
 @Module({
   imports: [
@@ -21,6 +22,7 @@ import { WageringModule } from './wagering/wagering.module.js';
         postgresConfig(config.getOrThrow<string>('databaseUrl')),
     }),
     WageringModule,
+    HealthModule,
   ],
 })
 export class AppModule {}

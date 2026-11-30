@@ -4,7 +4,7 @@ import {
   LockMode,
   type InferEntity,
 } from '@mikro-orm/postgresql';
-import { Inject, Injectable } from '@nestjs/common';
+import { Inject, Injectable, Logger, Optional } from '@nestjs/common';
 import { postgresTransaction } from '../../../db/postgres-transaction.js';
 import {
   CurrencyMismatchError,
@@ -38,6 +38,7 @@ import type {
   WagerResult,
   WagerSnapshot,
 } from './wagering.types.js';
+import { WagerMetrics } from '../observability/wager-metrics.service.js';
 import {
   nextReferenceAttemptAt,
   REFERENCE_INITIAL_DELAY_MS,
@@ -57,7 +58,12 @@ type WagerRow = InferEntity<typeof WagerRecord>;
 
 @Injectable()
 export class ProcessWagerTransaction {
-  constructor(@Inject(EntityManager) private readonly em: EntityManager) {}
+  private readonly logger = new Logger(ProcessWagerTransaction.name);
+
+  constructor(
+    @Inject(EntityManager) private readonly em: EntityManager,
+    @Optional() @Inject(WagerMetrics) private readonly metrics?: WagerMetrics,
+  ) {}
 
   execute(command: ProcessWagerCommand): Promise<WagerResult>;
   execute(
@@ -83,8 +89,11 @@ export class ProcessWagerTransaction {
     };
     const payloadHash = wagerPayloadHash(input);
     const id = randomUUID();
+    const source = messageId === undefined ? 'http' : 'sqs';
+    const startedAt = performance.now();
 
-    return postgresTransaction(
+    try {
+      const result = await postgresTransaction(
       this.em,
       async (em) => {
         const wager = WagerTransaction.create({ ...input, id, money });
@@ -226,7 +235,34 @@ export class ProcessWagerTransaction {
         return { ...snapshot, idempotentReplay: false };
       },
       COLLISION_CONSTRAINTS,
-    );
+      (sqlState, retrying) => {
+        this.metrics?.recordLockConflict(sqlState);
+        if (retrying) this.metrics?.recordRetry('postgres');
+      },
+      );
+
+      if (result === null) this.metrics?.recordDuplicate('inbox');
+      else if (result.idempotentReplay)
+        this.metrics?.recordDuplicate('idempotency');
+      else this.metrics?.recordTransaction(result.status, source);
+
+      this.logger.log('wager_transaction_result', {
+        event: 'wager_transaction_result',
+        correlationId: input.correlationId ?? result?.transactionId,
+        messageId,
+        transactionId: result?.transactionId,
+        walletId: input.walletId,
+        providerId: input.providerId,
+        status: result?.status,
+        duplicate: result === null || result?.idempotentReplay === true,
+      });
+      return result;
+    } finally {
+      this.metrics?.observeProcessingDuration(
+        source,
+        (performance.now() - startedAt) / 1_000,
+      );
+    }
   }
 
   async processPendingReference(
@@ -234,7 +270,9 @@ export class ProcessWagerTransaction {
     leaseToken: string,
     now = new Date(),
   ): Promise<'SKIPPED' | 'PENDING_REFERENCE' | 'PROCESSED' | 'REJECTED'> {
-    return postgresTransaction(
+    const startedAt = performance.now();
+    try {
+      const outcome = await postgresTransaction(
       this.em,
       async (em) => {
         const row = await em.findOne(
@@ -376,7 +414,23 @@ export class ProcessWagerTransaction {
         }
       },
       COLLISION_CONSTRAINTS,
-    );
+      (sqlState, retrying) => {
+        this.metrics?.recordLockConflict(sqlState);
+        if (retrying) this.metrics?.recordRetry('postgres');
+      },
+      );
+
+      if (outcome === 'PENDING_REFERENCE')
+        this.metrics?.recordRetry('pending_reference');
+      else if (outcome === 'PROCESSED' || outcome === 'REJECTED')
+        this.metrics?.recordTransaction(outcome, 'reference_recovery');
+      return outcome;
+    } finally {
+      this.metrics?.observeProcessingDuration(
+        'reference_recovery',
+        (performance.now() - startedAt) / 1_000,
+      );
+    }
   }
 
   private async deferPendingReference(

@@ -8,6 +8,7 @@ import {
   Inject,
   Injectable,
   Logger,
+  Optional,
   type BeforeApplicationShutdown,
   type OnApplicationBootstrap,
 } from '@nestjs/common';
@@ -26,6 +27,7 @@ import {
   VISIBILITY_SECONDS,
   WagerQueues,
 } from './wager-queues.js';
+import { WagerMetrics } from '../../observability/wager-metrics.service.js';
 
 @Injectable()
 export class WagerConsumer
@@ -39,6 +41,7 @@ export class WagerConsumer
     @Inject(WagerQueues) private readonly queues: WagerQueues,
     @Inject(ProcessWagerTransaction)
     private readonly process: ProcessWagerTransaction,
+    @Optional() @Inject(WagerMetrics) private readonly metrics?: WagerMetrics,
   ) {}
 
   onApplicationBootstrap(): void {
@@ -57,7 +60,8 @@ export class WagerConsumer
       } catch (error) {
         if (this.stop.signal.aborted) return;
 
-        this.logger.warn({
+        this.metrics?.recordRetry('sqs_consumer');
+        this.logger.warn('sqs_poll_failed', {
           event: 'sqs_poll_failed',
           errorType: error instanceof Error ? error.name : 'unknown',
         });
@@ -129,7 +133,7 @@ export class WagerConsumer
         messageId,
       );
 
-      this.logger.log({
+      this.logger.log('sqs_command_committed', {
         event: 'sqs_command_committed',
         ...context,
         transactionId: result?.transactionId,
@@ -137,11 +141,14 @@ export class WagerConsumer
         duplicate: !result || result.idempotentReplay,
       });
     } catch (error) {
+      this.metrics?.recordRetry('sqs_consumer');
       const permanent =
         error instanceof WageringError ||
         (error instanceof DomainError &&
           error.failureCode !== 'INVALID_TRANSACTION_STATE');
-      this.logger.warn({
+      this.logger.warn(
+        attempt >= MAX_RECEIVES ? 'sqs_receive_limit' : 'sqs_command_retry',
+        {
         event:
           attempt >= MAX_RECEIVES ? 'sqs_receive_limit' : 'sqs_command_retry',
         ...context,
@@ -149,7 +156,8 @@ export class WagerConsumer
         attempt,
         permanent,
         failureCode: permanent ? error.failureCode : undefined,
-      });
+        },
+      );
 
       await this.queues.client.send(
         new ChangeMessageVisibilityCommand({

@@ -4,6 +4,7 @@ import {
   Inject,
   Injectable,
   Logger,
+  Optional,
   type BeforeApplicationShutdown,
   type OnApplicationBootstrap,
 } from '@nestjs/common';
@@ -11,6 +12,7 @@ import { randomUUID } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 import type { IntegrationEventEnvelope } from '../../domain/events/integration-event.types.js';
 import { WagerQueues } from './wager-queues.js';
+import { WagerMetrics } from '../../observability/wager-metrics.service.js';
 
 @Injectable()
 export class OutboxRelay
@@ -23,6 +25,7 @@ export class OutboxRelay
   constructor(
     @Inject(EntityManager) private readonly em: EntityManager,
     @Inject(WagerQueues) private readonly queues: WagerQueues,
+    @Optional() @Inject(WagerMetrics) private readonly metrics?: WagerMetrics,
   ) {}
 
   onApplicationBootstrap(): void {
@@ -39,7 +42,8 @@ export class OutboxRelay
       try {
         if (await this.publishOnce()) continue;
       } catch (error) {
-        this.logger.error({
+        this.metrics?.recordRetry('outbox_relay');
+        this.logger.error('outbox_relay_failed', {
           event: 'outbox_relay_failed',
           errorType: error instanceof Error ? error.name : 'unknown',
         });
@@ -86,6 +90,18 @@ export class OutboxRelay
       lagMs: Number(row.lag_ms),
       correlationId: row.payload.correlationId,
       causationId: row.payload.causationId,
+      transactionId:
+        'transactionId' in row.payload.payload
+          ? String(row.payload.payload.transactionId)
+          : undefined,
+      walletId:
+        'walletId' in row.payload.payload
+          ? String(row.payload.payload.walletId)
+          : undefined,
+      providerId:
+        'providerId' in row.payload.payload
+          ? String(row.payload.payload.providerId)
+          : undefined,
     };
 
     try {
@@ -99,9 +115,11 @@ export class OutboxRelay
         }),
         { abortSignal: AbortSignal.timeout(5000) },
       );
+      this.metrics?.observeOutboxPublishLag(Number(row.lag_ms) / 1_000);
     } catch (error) {
+      this.metrics?.recordRetry('outbox_relay');
       const backoff = Math.min(900, 2 ** Math.min(row.attempts - 1, 10));
-      this.logger.warn({
+      this.logger.warn('outbox_publish_retry', {
         event: 'outbox_publish_retry',
         ...context,
         backoff,
@@ -122,9 +140,12 @@ export class OutboxRelay
       [row.event_id, token],
     );
     if (marked.length)
-      this.logger.log({ event: 'outbox_published', ...context });
+      this.logger.log('outbox_published', {
+        event: 'outbox_published',
+        ...context,
+      });
     else
-      this.logger.warn({
+      this.logger.warn('outbox_claim_expired_after_send', {
         event: 'outbox_claim_expired_after_send',
         ...context,
       });

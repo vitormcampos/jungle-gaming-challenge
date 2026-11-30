@@ -6,8 +6,13 @@ import {
   ReceiveMessageCommand,
   SendMessageCommand,
 } from '@aws-sdk/client-sqs';
+import { MikroOrmModule } from '@mikro-orm/nestjs';
 import { MikroORM } from '@mikro-orm/postgresql';
-import { ConfigService } from '@nestjs/config';
+import { ConfigModule, ConfigService } from '@nestjs/config';
+import { ScheduleModule } from '@nestjs/schedule';
+import { Test } from '@nestjs/testing';
+import type { INestApplication } from '@nestjs/common';
+import request from 'supertest';
 import {
   PostgreSqlContainer,
   type StartedPostgreSqlContainer,
@@ -21,6 +26,8 @@ import { validateEnvironment } from '../src/config/environment.js';
 import { CreateWallet } from '../src/wagering/application/create-wallet.js';
 import { ProcessWagerTransaction } from '../src/wagering/application/process-wager-transaction.js';
 import { postgresConfig } from '../db/postgres.config.js';
+import { HealthModule } from '../src/health/health.module.js';
+import { PendingReferenceRecoveryService } from '../src/wagering/tasks/pending-reference-recovery.service.js';
 import { OutboxRelay } from '../src/wagering/infrastructure/sqs/outbox-relay.js';
 import { WagerConsumer } from '../src/wagering/infrastructure/sqs/wager-consumer.js';
 import { WagerQueues } from '../src/wagering/infrastructure/sqs/wager-queues.js';
@@ -29,6 +36,7 @@ let pg: StartedPostgreSqlContainer | undefined;
 let sqs: StartedTestContainer | undefined;
 let orm: MikroORM;
 let queues: WagerQueues;
+let healthApp: INestApplication | undefined;
 const money = (amount: string) => ({ amount, currency: 'BRL' });
 
 beforeAll(async () => {
@@ -43,23 +51,43 @@ beforeAll(async () => {
   orm = await MikroORM.init(postgresConfig(databaseUrl));
   await orm.migrator.up();
 
-  queues = new WagerQueues(
-    new ConfigService(
-      validateEnvironment({
-        NODE_ENV: 'test',
-        DATABASE_URL: databaseUrl,
-        AWS_ENDPOINT_URL: `http://${sqs.getHost()}:${sqs.getMappedPort(4566)}`,
-        AWS_ACCESS_KEY_ID: 'test',
-        AWS_SECRET_ACCESS_KEY: 'test',
+  const environment = validateEnvironment({
+    NODE_ENV: 'test',
+    DATABASE_URL: databaseUrl,
+    AWS_ENDPOINT_URL: `http://${sqs.getHost()}:${sqs.getMappedPort(4566)}`,
+    AWS_ACCESS_KEY_ID: 'test',
+    AWS_SECRET_ACCESS_KEY: 'test',
+  });
+  queues = new WagerQueues(new ConfigService(environment));
+
+  const module = await Test.createTestingModule({
+    imports: [
+      ConfigModule.forRoot({
+        isGlobal: true,
+        ignoreEnvFile: true,
+        validate: () => environment,
       }),
-    ),
-  );
+      MikroOrmModule.forRoot(postgresConfig(databaseUrl)),
+      ScheduleModule.forRoot(),
+      HealthModule,
+    ],
+  })
+    .overrideProvider(WagerConsumer)
+    .useValue({})
+    .overrideProvider(OutboxRelay)
+    .useValue({})
+    .overrideProvider(PendingReferenceRecoveryService)
+    .useValue({})
+    .compile();
+  healthApp = module.createNestApplication({ logger: false });
+  await healthApp.init();
 });
 
 afterAll(async () => {
   queues?.onApplicationShutdown();
 
   try {
+    await healthApp?.close();
     await orm?.close();
   } finally {
     await Promise.all([pg?.stop(), sqs?.stop()]);
@@ -452,4 +480,31 @@ it('backs off on broker failure and republishes the same eventId after a post-se
       [retry.event_id],
     ),
   ).toEqual([{ attempts: 3 }]);
+});
+
+it('reports PostgreSQL and SQS readiness independently', async () => {
+  const http = request(healthApp!.getHttpServer());
+  await http.get('/health/ready').expect(200);
+
+  const healthQueues = healthApp!.get(WagerQueues);
+  const unavailableSqs = vi
+    .spyOn(healthQueues, 'checkAvailability')
+    .mockRejectedValueOnce(new Error('private endpoint detail'));
+  const sqsFailure = await http.get('/health/ready').expect(503);
+  unavailableSqs.mockRestore();
+  expect(sqsFailure.body.info.postgres.status).toBe('up');
+  expect(sqsFailure.body.error.sqs).toMatchObject({
+    status: 'down',
+    message: 'SQS unavailable',
+  });
+  expect(JSON.stringify(sqsFailure.body)).not.toContain('private endpoint detail');
+
+  await pg!.stop();
+  pg = undefined;
+  const postgresFailure = await http.get('/health/ready').expect(503);
+  expect(postgresFailure.body.error.postgres).toMatchObject({
+    status: 'down',
+    message: 'PostgreSQL unavailable',
+  });
+  expect(postgresFailure.body.info.sqs.status).toBe('up');
 });

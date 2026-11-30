@@ -112,7 +112,7 @@ export class WageringQueries {
 
     if (!row.consistent) {
       this.reconciliationMismatches++;
-      this.logger.warn({
+      this.logger.warn('reconciliation_mismatch', {
         event: 'reconciliation_mismatch',
         walletId,
         correlationId,

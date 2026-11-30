@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { EntityManager } from '@mikro-orm/postgresql';
-import { Inject, Injectable } from '@nestjs/common';
+import { Inject, Injectable, Logger, Optional } from '@nestjs/common';
 import {
   postgresTransaction,
   violatedConstraint,
@@ -22,10 +22,16 @@ import {
 } from '../infrastructure/persistence/financial-records.js';
 import { WageringError } from './wagering-error.js';
 import type { CreateWalletCommand, WalletResult } from './wagering.types.js';
+import { WagerMetrics } from '../observability/wager-metrics.service.js';
 
 @Injectable()
 export class CreateWallet {
-  constructor(@Inject(EntityManager) private readonly em: EntityManager) {}
+  private readonly logger = new Logger(CreateWallet.name);
+
+  constructor(
+    @Inject(EntityManager) private readonly em: EntityManager,
+    @Optional() @Inject(WagerMetrics) private readonly metrics?: WagerMetrics,
+  ) {}
 
   async execute(command: CreateWalletCommand): Promise<WalletResult> {
     const openingBalance = Money.from(command.openingBalance);
@@ -38,8 +44,9 @@ export class CreateWallet {
       openingBalance,
     });
 
+    const startedAt = performance.now();
     try {
-      return await postgresTransaction(this.em, async (em) => {
+      const result = await postgresTransaction(this.em, async (em) => {
         const now = new Date();
 
         em.create(WalletRecord, {
@@ -61,11 +68,29 @@ export class CreateWallet {
           balance: wallet.balance.toJSON(),
           version: wallet.version.toString(),
         };
+      }, [], (sqlState, retrying) => {
+        this.metrics?.recordLockConflict(sqlState);
+        if (retrying) this.metrics?.recordRetry('postgres');
       });
+
+      if (openingBalance.isPositive())
+        this.metrics?.recordTransaction('PROCESSED', 'wallet_opening');
+      this.logger.log('wallet_created', {
+        event: 'wallet_created',
+        correlationId: command.correlationId,
+        walletId: wallet.id,
+        openingTransaction: openingBalance.isPositive(),
+      });
+      return result;
     } catch (error) {
       if (violatedConstraint(error) === 'wallets_player_currency_unique')
         throw new WageringError('WALLET_ALREADY_EXISTS');
       throw error;
+    } finally {
+      this.metrics?.observeProcessingDuration(
+        'wallet_opening',
+        (performance.now() - startedAt) / 1_000,
+      );
     }
   }
 

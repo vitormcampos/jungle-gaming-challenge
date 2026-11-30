@@ -5,7 +5,21 @@ import { AppModule } from './app.module.js';
 
 async function bootstrap() {
   const app = await NestFactory.create(AppModule, {
-    logger: new ConsoleLogger({ json: true }),
+    logger: new ConsoleLogger({
+      json: true,
+      flattenParams: true,
+      redact: [
+        'authorization',
+        'accessKeyId',
+        'awsAccessKeyId',
+        'secretAccessKey',
+        'awsSecretAccessKey',
+        'token',
+        'money',
+        'amount',
+        'payload',
+      ],
+    }),
   });
   app.enableShutdownHooks();
 
