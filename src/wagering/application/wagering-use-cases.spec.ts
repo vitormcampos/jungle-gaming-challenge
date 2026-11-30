@@ -362,6 +362,98 @@ describe('Wagering application ports (without ORM)', () => {
     expect(f.transaction.outbox.append).not.toHaveBeenCalled();
   });
 
+  it('audits an allowlisted permanent failure after rollback without moving money', async () => {
+    const f = fixture();
+    const scope = vi
+      .spyOn(f.persistence, 'transaction')
+      .mockRejectedValueOnce(new PersistenceError(false, true));
+    await expect(f.submit.execute(f.command, 'message')).resolves.toMatchObject(
+      {
+        status: 'FAILED',
+        failureCode: 'PROCESSING_FAILED',
+        balance: money('100.00'),
+      },
+    );
+    expect(scope).toHaveBeenCalledTimes(2);
+    expect(f.transaction.inbox.reserve).toHaveBeenCalledOnce();
+    expect(f.transaction.wallets.changeBalance).not.toHaveBeenCalled();
+    expect(f.transaction.ledger.append).not.toHaveBeenCalled();
+    expect(f.transaction.outbox.append.mock.calls[0][0].eventType).toBe(
+      'WagerTransactionFailed',
+    );
+  });
+
+  it('replays a concurrent winner instead of replacing it with a permanent failure audit', async () => {
+    const f = fixture();
+    const wager = WagerTransaction.create({
+      ...f.command,
+      id: randomUUID(),
+      money: Money.from(f.command.money),
+    });
+    wager.markProcessed();
+    const snapshot = {
+      transactionId: wager.id,
+      walletId: f.wallet.id,
+      status: wager.status,
+      balance: money('80.00'),
+    };
+    f.transaction.wagers.findByKey.mockResolvedValue(
+      stored(wager, {
+        payloadHash: wagerPayloadHash(f.command),
+        responseSnapshot: snapshot,
+      }),
+    );
+    vi.spyOn(f.persistence, 'transaction').mockRejectedValueOnce(
+      new PersistenceError(false, true),
+    );
+    await expect(f.submit.execute(f.command)).resolves.toEqual({
+      ...snapshot,
+      idempotentReplay: true,
+    });
+    expect(f.transaction.wagers.insert).not.toHaveBeenCalled();
+    expect(f.transaction.ledger.append).not.toHaveBeenCalled();
+  });
+
+  it('propagates a failed permanent audit instead of claiming the command was committed', async () => {
+    const f = fixture();
+    const error = new PersistenceError(false, true);
+    const scope = vi
+      .spyOn(f.persistence, 'transaction')
+      .mockRejectedValue(error);
+    await expect(f.submit.execute(f.command, 'message')).rejects.toBe(error);
+    expect(scope).toHaveBeenCalledTimes(2);
+  });
+
+  it('audits a permanent failure in reference recovery without rewriting its response snapshot', async () => {
+    const f = fixture();
+    const item = pending(f);
+    f.transaction.wagers.lockPending.mockResolvedValue(item);
+    vi.spyOn(f.persistence, 'transaction').mockRejectedValueOnce(
+      new PersistenceError(false, true),
+    );
+    await expect(f.recover.execute(item.wager.id, 'lease', now)).resolves.toBe(
+      'FAILED',
+    );
+    expect(f.transaction.wagers.updatePending).toHaveBeenCalledWith(
+      expect.objectContaining({ terminal: item.wager, nextAttemptAt: null }),
+    );
+    expect(f.transaction.ledger.append).not.toHaveBeenCalled();
+    expect(f.transaction.outbox.append.mock.calls[0][0].eventType).toBe(
+      'WagerTransactionFailed',
+    );
+  });
+
+  it('propagates unknown internal failures instead of auditing them as permanent', async () => {
+    const f = fixture();
+    const error = new PersistenceError(false);
+    const scope = vi
+      .spyOn(f.persistence, 'transaction')
+      .mockRejectedValueOnce(error);
+    await expect(f.submit.execute(f.command)).rejects.toBe(error);
+    expect(scope).toHaveBeenCalledOnce();
+    expect(f.transaction.wagers.insert).not.toHaveBeenCalled();
+  });
+
   it('counts reconciliation discrepancies without changing the balance', async () => {
     const f = fixture();
     const result = {

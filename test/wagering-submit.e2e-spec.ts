@@ -30,6 +30,7 @@ it('returns submit results through Nest interceptors, preserving dynamic status 
       ['PROCESSED', 200],
       ['PENDING_REFERENCE', 202],
       ['REJECTED', 422],
+      ['FAILED', 500],
     ] as const) {
       const result = {
         transactionId: crypto.randomUUID(),
@@ -37,6 +38,7 @@ it('returns submit results through Nest interceptors, preserving dynamic status 
         balance: { amount: '80.00', currency: 'BRL' },
         idempotentReplay: false,
         ...(status === 'REJECTED' && { failureCode: 'INSUFFICIENT_FUNDS' }),
+        ...(status === 'FAILED' && { failureCode: 'PROCESSING_FAILED' }),
       };
       execute.mockResolvedValueOnce(result);
       const response = await request(app.getHttpServer())

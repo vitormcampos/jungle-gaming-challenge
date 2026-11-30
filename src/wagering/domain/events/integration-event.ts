@@ -1,6 +1,8 @@
 import { DomainError } from '../domain-error.js';
 import type { WagerTransaction } from '../entities/wager-transaction.entity.js';
 import type { Wallet } from '../entities/wallet.entity.js';
+import type { WalletLedgerEntry } from '../entities/wallet-ledger-entry.entity.js';
+import { safeInteger } from '../safe-integer.js';
 import type {
   IntegrationEventEnvelope,
   IntegrationEventMetadata,
@@ -8,6 +10,7 @@ import type {
   WagerTransactionEventPayload,
   WagerTransactionPendingReferencePayload,
   WagerTransactionRejectedPayload,
+  WagerTransactionFailedPayload,
 } from './integration-event.types.js';
 
 export abstract class IntegrationEvent<
@@ -21,7 +24,7 @@ export abstract class IntegrationEvent<
   readonly correlationId: string;
   readonly causationId?: string;
   readonly occurredAt: string;
-  readonly payload: Readonly<TPayload>;
+  readonly data: Readonly<TPayload>;
 
   protected constructor(metadata: IntegrationEventMetadata, payload: TPayload) {
     this.assertMetadata(metadata);
@@ -30,7 +33,7 @@ export abstract class IntegrationEvent<
     this.correlationId = metadata.correlationId;
     this.causationId = metadata.causationId;
     this.occurredAt = metadata.occurredAt.toISOString();
-    this.payload = Object.freeze(payload);
+    this.data = Object.freeze(payload);
   }
 
   toJSON(): IntegrationEventEnvelope<TEventType, Readonly<TPayload>> {
@@ -42,7 +45,7 @@ export abstract class IntegrationEvent<
       correlationId: this.correlationId,
       causationId: this.causationId,
       occurredAt: this.occurredAt,
-      payload: this.payload,
+      data: this.data,
     };
   }
 
@@ -129,18 +132,56 @@ export class WagerTransactionRejected extends IntegrationEvent<
   }
 }
 
+export class WagerTransactionFailed extends IntegrationEvent<
+  'WagerTransactionFailed',
+  WagerTransactionFailedPayload
+> {
+  readonly eventType = 'WagerTransactionFailed';
+
+  constructor(
+    metadata: IntegrationEventMetadata,
+    transaction: WagerTransaction,
+  ) {
+    if (transaction.status !== 'FAILED' || !transaction.failureCode)
+      throw new DomainError(
+        'INVALID_WAGER_TRANSACTION',
+        'Failed event requires a failed transaction and failure code',
+      );
+    super(metadata, {
+      ...transactionPayload(transaction),
+      failureCode: transaction.failureCode,
+    });
+    this.seal();
+  }
+}
+
 export class WalletBalanceChanged extends IntegrationEvent<
   'WalletBalanceChanged',
   WalletBalanceChangedPayload
 > {
   readonly eventType = 'WalletBalanceChanged';
 
-  constructor(metadata: IntegrationEventMetadata, wallet: Wallet) {
+  constructor(
+    metadata: IntegrationEventMetadata,
+    wallet: Wallet,
+    entry: WalletLedgerEntry,
+  ) {
+    if (
+      entry.walletId !== wallet.id ||
+      !entry.balanceAfter.equals(wallet.balance)
+    )
+      throw new DomainError(
+        'INVALID_LEDGER_ENTRY',
+        'Balance event must match its wallet and ledger entry',
+      );
     super(metadata, {
       walletId: wallet.id,
-      playerId: wallet.playerId,
-      balance: Object.freeze(wallet.balance.toJSON()),
-      version: wallet.version.toString(),
+      transactionId: entry.transactionId,
+      direction: entry.direction,
+      money: Object.freeze(entry.amount.toJSON()),
+      balanceBefore: Object.freeze(entry.balanceBefore.toJSON()),
+      balanceAfter: Object.freeze(entry.balanceAfter.toJSON()),
+      walletVersion: safeInteger(wallet.version),
     });
     this.seal();
   }

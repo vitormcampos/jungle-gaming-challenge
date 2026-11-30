@@ -41,6 +41,28 @@ it('classifies unknown driver/ORM failures as internal, not business rejection',
   ).toThrow(new PersistenceError(false));
 });
 
+it.each([
+  ['22001', false, true],
+  ['23514', false, false],
+  ['P0001', false, false],
+  ['40001', true, false],
+] as const)(
+  'classifies %s without turning unknown failures into terminal outcomes',
+  (code, transient, permanent) => {
+    expect.assertions(3);
+    const error = new DriverException(
+      Object.assign(new Error('private details'), { code }),
+    );
+    try {
+      translatePersistenceError(error);
+    } catch (translated) {
+      expect(translated).toBeInstanceOf(PersistenceError);
+      expect(translated).toMatchObject({ transient, permanent });
+      expect((translated as Error).message).not.toContain('private details');
+    }
+  },
+);
+
 it('maps wallet uniqueness to the existing application conflict', () => {
   const driver = new UniqueConstraintViolationException(
     Object.assign(new Error('duplicate'), {

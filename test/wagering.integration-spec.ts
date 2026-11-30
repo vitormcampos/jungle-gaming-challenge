@@ -10,8 +10,6 @@ import { ProcessWagerTransaction } from '../src/wagering/application/process-wag
 import { RecoverPendingReference } from '../src/wagering/application/recover-pending-reference.js';
 import { MikroWageringPersistence } from '../src/wagering/infrastructure/persistence/mikro-wagering-persistence.js';
 import { stubWagerMetrics } from './fixtures/wager-metrics.js';
-
-const metrics = stubWagerMetrics();
 import type { ProcessWagerCommand } from '../src/wagering/application/wagering.types.js';
 import { LedgerRecord } from '../src/wagering/infrastructure/persistence/entities/ledger-record.entity.js';
 import { OutboxRecord } from '../src/wagering/infrastructure/persistence/entities/outbox-record.entity.js';
@@ -23,6 +21,7 @@ import { postgresConfig } from '../db/postgres.config.js';
 import { validateEnvironment } from '../src/config/environment.js';
 import { PendingReferenceRecoveryService } from '../src/wagering/tasks/pending-reference-recovery.service.js';
 
+const metrics = stubWagerMetrics();
 const connect = (url: string) => MikroORM.init(postgresConfig(url));
 
 let container: StartedPostgreSqlContainer | undefined;
@@ -46,6 +45,7 @@ afterAll(async () => {
 });
 
 const money = (amount: string) => ({ amount, currency: 'BRL' });
+
 const createWallet = (
   amount: string,
   playerId = crypto.randomUUID().toString(),
@@ -57,11 +57,13 @@ const createWallet = (
     playerId,
     openingBalance: money(amount),
   });
+
 const processWager = (command: ProcessWagerCommand, instance = 0) =>
   new ProcessWagerTransaction(
     new MikroWageringPersistence(instances[instance].em, metrics),
     metrics,
   ).execute(command);
+
 const referenceWorker = (instance = 0) =>
   new PendingReferenceRecoveryService(
     new PendingReferenceClaimRepository(instances[instance].em),
@@ -78,6 +80,7 @@ const referenceWorker = (instance = 0) =>
     new SchedulerRegistry(),
     metrics,
   );
+
 async function isolateOtherPendingReferences(
   em: ReturnType<(typeof instances)[number]['em']['fork']>,
   exceptId: string,
@@ -693,6 +696,57 @@ it('does not consume a reference attempt when its transaction rolls back', async
     referenceAttempts: 1,
   });
   await reconciled(wallet.walletId, '100.00', 3, 3n);
+});
+
+it('audits a permanent reference-recovery failure while preserving the accepted replay snapshot', async () => {
+  const wallet = await createWallet('100.00');
+  const referenceId = crypto.randomUUID();
+  const refund = command(wallet, {
+    kind: 'REFUND',
+    referenceExternalTransactionId: referenceId,
+  });
+  const accepted = await processWager(refund);
+  await processWager(command(wallet, { externalTransactionId: referenceId }));
+  const em = instances[0].em.fork();
+  const pending = await em.findOneOrFail(WagerRecord, accepted.transactionId);
+  const due = pending.referenceNextAttemptAt!;
+  await isolateOtherPendingReferences(em, accepted.transactionId, due);
+  await em.execute(`CREATE FUNCTION fail_permanent_reference() RETURNS trigger LANGUAGE plpgsql AS $$
+    BEGIN RAISE EXCEPTION 'permanent reference storage failure' USING ERRCODE = '22001'; END $$`);
+  await em.execute(
+    `CREATE TRIGGER fail_permanent_reference BEFORE INSERT ON wallet_ledger_entries FOR EACH ROW EXECUTE FUNCTION fail_permanent_reference()`,
+  );
+  try {
+    expect(await referenceWorker().processDue(due)).toBe(1);
+  } finally {
+    await em.execute(
+      'DROP TRIGGER fail_permanent_reference ON wallet_ledger_entries',
+    );
+    await em.execute('DROP FUNCTION fail_permanent_reference()');
+  }
+  const current = await instances[0].em
+    .fork()
+    .findOneOrFail(WagerRecord, accepted.transactionId);
+  expect(current).toMatchObject({
+    status: 'FAILED',
+    failureCode: 'PROCESSING_FAILED',
+    referenceAttempts: 1,
+    responseSnapshot: { status: 'PENDING_REFERENCE' },
+  });
+  await expect(processWager(refund)).resolves.toEqual({
+    ...accepted,
+    idempotentReplay: true,
+  });
+  expect(
+    await em.count(OutboxRecord, {
+      aggregateId: accepted.transactionId,
+      eventType: 'WagerTransactionFailed',
+    }),
+  ).toBe(1);
+  expect(
+    await em.count(LedgerRecord, { transactionId: accepted.transactionId }),
+  ).toBe(0);
+  await reconciled(wallet.walletId, '80.00', 2, 2n);
 });
 
 it('does not let an unrelated wallet reserve a reversal of the right wallet', async () => {

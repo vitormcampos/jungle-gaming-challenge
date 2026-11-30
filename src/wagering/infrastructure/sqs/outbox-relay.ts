@@ -63,7 +63,10 @@ export class OutboxRelay
       {
         event_id: string;
         attempts: number;
-        payload: IntegrationEventEnvelope<string, object>;
+        payload: Omit<IntegrationEventEnvelope<string, object>, 'data'> & {
+          data?: object;
+          payload?: object;
+        };
         lag_ms: string;
       }[]
     >(
@@ -83,6 +86,9 @@ export class OutboxRelay
     );
     if (!row) return false;
 
+    // Already committed legacy events must remain publishable with their original envelope/eventId.
+    const data = row.payload.data ?? row.payload.payload;
+    const eventData = data && typeof data === 'object' ? data : {};
     const context = {
       eventId: row.event_id,
       attempts: row.attempts,
@@ -90,22 +96,20 @@ export class OutboxRelay
       correlationId: row.payload.correlationId,
       causationId: row.payload.causationId,
       transactionId:
-        'transactionId' in row.payload.payload
-          ? String(row.payload.payload.transactionId)
+        'transactionId' in eventData
+          ? String(eventData.transactionId)
           : undefined,
       walletId:
-        'walletId' in row.payload.payload
-          ? String(row.payload.payload.walletId)
-          : undefined,
+        'walletId' in eventData ? String(eventData.walletId) : undefined,
       providerId:
-        'providerId' in row.payload.payload
-          ? String(row.payload.payload.providerId)
-          : undefined,
+        'providerId' in eventData ? String(eventData.providerId) : undefined,
     };
 
     try {
       if (row.payload.eventId !== row.event_id)
         throw new Error('Outbox payload eventId does not match row');
+      if (!data || typeof data !== 'object' || Array.isArray(data))
+        throw new Error('Outbox event has no valid data object');
 
       await this.queues.client.send(
         new SendMessageCommand({

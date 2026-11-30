@@ -18,6 +18,7 @@ async function bootstrap() {
         'money',
         'amount',
         'payload',
+        'data',
       ],
     }),
   });

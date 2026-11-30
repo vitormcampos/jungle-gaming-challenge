@@ -5,6 +5,7 @@ import type { WalletLedgerEntry } from '../domain/entities/wallet-ledger-entry.e
 import {
   WagerTransactionProcessed,
   WagerTransactionRejected,
+  WagerTransactionFailed,
   WagerTransactionPendingReference,
   WalletBalanceChanged,
 } from '../domain/events/integration-event.js';
@@ -37,6 +38,8 @@ export function appendWagerEvents(
       new WagerTransactionRejected(metadata, wager),
       now,
     );
+  else if (wager.status === 'FAILED')
+    transaction.outbox.append(new WagerTransactionFailed(metadata, wager), now);
   else if (wager.status === 'PENDING_REFERENCE')
     transaction.outbox.append(
       new WagerTransactionPendingReference(metadata, wager),
@@ -48,6 +51,7 @@ export function appendWagerEvents(
       new WalletBalanceChanged(
         { ...metadata, eventId: randomUUID(), aggregateId: wallet.id },
         wallet,
+        entry,
       ),
       now,
     );

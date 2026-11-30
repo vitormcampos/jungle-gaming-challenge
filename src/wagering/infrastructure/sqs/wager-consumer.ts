@@ -14,13 +14,10 @@ import {
 import { setTimeout as delay } from 'node:timers/promises';
 import { ProcessWagerTransaction } from '../../application/process-wager-transaction.js';
 import { WageringError } from '../../application/wagering-error.js';
+import { PersistenceError } from '../../application/persistence-error.js';
 import { DomainError } from '../../domain/domain-error.js';
-import {
-  invalidInput,
-  objectInput,
-  textInput,
-  wagerInput,
-} from '../../presentation/wager-input.js';
+import { invalidInput } from '../../presentation/wager-input.js';
+import { wagerRequestInput } from '../../presentation/wager-request-input.js';
 import {
   MAX_RECEIVES,
   VISIBILITY_SECONDS,
@@ -111,15 +108,7 @@ export class WagerConsumer
         invalidInput();
       }
 
-      const envelope = objectInput(payload);
-      if (envelope.version !== 1) return invalidInput();
-
-      const messageId = textInput(envelope.messageId);
-      const correlationId =
-        envelope.correlationId === undefined
-          ? messageId
-          : textInput(envelope.correlationId);
-      const command = wagerInput(envelope.payload, envelope.idempotencyKey);
+      const { messageId, correlationId, command } = wagerRequestInput(payload);
       context = {
         messageId,
         correlationId,
@@ -142,6 +131,7 @@ export class WagerConsumer
     } catch (error) {
       this.metrics.recordRetry('sqs_consumer');
       const permanent =
+        (error instanceof PersistenceError && error.permanent) ||
         error instanceof WageringError ||
         (error instanceof DomainError &&
           error.failureCode !== 'INVALID_TRANSACTION_STATE');
@@ -154,7 +144,15 @@ export class WagerConsumer
           brokerMessageId: message.MessageId,
           attempt,
           permanent,
-          failureCode: permanent ? error.failureCode : undefined,
+          failureClass: permanent
+            ? 'permanent'
+            : error instanceof PersistenceError && error.transient
+              ? 'transient'
+              : 'internal',
+          failureCode:
+            error instanceof WageringError || error instanceof DomainError
+              ? error.failureCode
+              : undefined,
         },
       );
 

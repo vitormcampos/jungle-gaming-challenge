@@ -15,6 +15,8 @@ import type { Response } from 'express';
 import { CreateWallet } from '../../application/create-wallet.js';
 import { ProcessWagerTransaction } from '../../application/process-wager-transaction.js';
 import { WageringQueries } from '../../application/wagering-queries.js';
+import { safeInteger } from '../../domain/safe-integer.js';
+import { walletResponse } from './wagering-response.js';
 import {
   invalidInput,
   moneyInput,
@@ -43,6 +45,7 @@ function decodeCursor(value: unknown) {
   return { createdAt, id: uuidInput(id) };
 }
 
+// External IdP integration point: attach @UseGuards(ProviderIdentityGuard) here and bind verified provider identity.
 @Controller()
 export class WageringController {
   constructor(
@@ -53,7 +56,7 @@ export class WageringController {
   ) {}
 
   @Post('wallets')
-  createWallet(
+  async createWallet(
     @Body() value: unknown,
     @Res({ passthrough: true }) response: Response,
   ) {
@@ -61,16 +64,18 @@ export class WageringController {
     response.setHeader('X-Correlation-Id', correlationId);
     const body = objectInput(value);
 
-    return this.create.execute({
-      playerId: textInput(body.playerId),
-      openingBalance: moneyInput(body.openingBalance),
-      correlationId,
-    });
+    return walletResponse(
+      await this.create.execute({
+        playerId: textInput(body.playerId),
+        openingBalance: moneyInput(body.initialBalance),
+        correlationId,
+      }),
+    );
   }
 
   @Get('wallets/:walletId')
-  wallet(@Param('walletId') id: unknown) {
-    return this.queries.wallet(uuidInput(id));
+  async wallet(@Param('walletId') id: unknown) {
+    return walletResponse(await this.queries.wallet(uuidInput(id)));
   }
 
   @Get('wallets/:walletId/ledger')
@@ -103,14 +108,18 @@ export class WageringController {
 
   @Post('wallets/:walletId/reconciliation')
   @HttpCode(200)
-  reconcile(
+  async reconcile(
     @Param('walletId') id: unknown,
     @Res({ passthrough: true }) response: Response,
   ) {
     const correlationId = randomUUID();
     response.setHeader('X-Correlation-Id', correlationId);
 
-    return this.queries.reconcile(uuidInput(id), correlationId);
+    const { entryCount, ...result } = await this.queries.reconcile(
+      uuidInput(id),
+      correlationId,
+    );
+    return { ...result, checkedEntries: safeInteger(entryCount) };
   }
 
   @Post('wagering/transactions')
@@ -132,7 +141,9 @@ export class WageringController {
         ? 202
         : result.status === 'REJECTED'
           ? 422
-          : 200,
+          : result.status === 'FAILED'
+            ? 500
+            : 200,
     );
     return result;
   }
@@ -142,7 +153,7 @@ export class WageringController {
     return this.queries.transaction({ id: uuidInput(id) });
   }
 
-  @Get('wagering/transactions/external/:providerId/:externalTransactionId')
+  @Get('providers/:providerId/wagering/transactions/:externalTransactionId')
   external(
     @Param('providerId') provider: unknown,
     @Param('externalTransactionId') external: unknown,

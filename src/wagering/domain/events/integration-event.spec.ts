@@ -7,6 +7,7 @@ import {
   WagerTransactionPendingReference,
   WagerTransactionProcessed,
   WagerTransactionRejected,
+  WagerTransactionFailed,
 } from './integration-event.js';
 
 const eventMetadata = {
@@ -43,7 +44,7 @@ describe('Integration events', () => {
       eventType: 'WagerTransactionProcessed',
       version: 1,
       occurredAt: '2026-01-02T03:04:05.000Z',
-      payload: {
+      data: {
         transactionId: 'transaction-1',
         providerId: 'provider-1',
         externalTransactionId: 'external-1',
@@ -55,7 +56,7 @@ describe('Integration events', () => {
         money: { amount: '25.00', currency: 'BRL' },
       },
     });
-    expect(event.payload.money).not.toBeInstanceOf(Money);
+    expect(event.data.money).not.toBeInstanceOf(Money);
     expect(Object.isFrozen(event)).toBe(true);
   });
 
@@ -64,7 +65,7 @@ describe('Integration events', () => {
     transaction.markRejected('INSUFFICIENT_FUNDS');
     const event = new WagerTransactionRejected(eventMetadata, transaction);
 
-    expect(event.toJSON().payload.failureCode).toBe('INSUFFICIENT_FUNDS');
+    expect(event.toJSON().data.failureCode).toBe('INSUFFICIENT_FUNDS');
     expect(event.eventType).toBe('WagerTransactionRejected');
     expect(event.version).toBe(1);
   });
@@ -88,7 +89,7 @@ describe('Integration events', () => {
       transaction,
     );
 
-    expect(event.toJSON().payload.referenceExternalTransactionId).toBe(
+    expect(event.toJSON().data.referenceExternalTransactionId).toBe(
       'bet-external',
     );
     expect(event.eventType).toBe('WagerTransactionPendingReference');
@@ -101,16 +102,31 @@ describe('Integration events', () => {
       playerId: 'player-1',
       openingBalance: Money.from({ amount: '90.10', currency: 'BRL' }),
     });
-    const event = new WalletBalanceChanged(eventMetadata, wallet);
+    const entry = wallet.apply(createBet(), { ledgerEntryId: 'entry-1' })!;
+    const event = new WalletBalanceChanged(eventMetadata, wallet, entry);
 
-    expect(event.toJSON().payload).toEqual({
+    expect(event.toJSON().data).toEqual({
       walletId: 'wallet-1',
-      playerId: 'player-1',
-      balance: { amount: '90.10', currency: 'BRL' },
-      version: '1',
+      transactionId: 'transaction-1',
+      direction: 'DEBIT',
+      money: { amount: '25.00', currency: 'BRL' },
+      balanceBefore: { amount: '90.10', currency: 'BRL' },
+      balanceAfter: { amount: '65.10', currency: 'BRL' },
+      walletVersion: 2,
     });
-    expect(JSON.stringify(event)).toContain('"amount":"90.10"');
+    expect(JSON.stringify(event)).toContain('"amount":"65.10"');
     expect(event.version).toBe(1);
+  });
+
+  it('serializes a terminal infrastructure failure without financial data loss', () => {
+    const transaction = createBet();
+    transaction.markFailed('PROCESSING_FAILED');
+    const event = new WagerTransactionFailed(eventMetadata, transaction);
+    expect(event.toJSON().data.failureCode).toBe('PROCESSING_FAILED');
+    expect(event.eventType).toBe('WagerTransactionFailed');
+    expect(
+      () => new WagerTransactionFailed(eventMetadata, createBet()),
+    ).toThrow(DomainError);
   });
 
   it('rejects event construction for the wrong transaction state', () => {

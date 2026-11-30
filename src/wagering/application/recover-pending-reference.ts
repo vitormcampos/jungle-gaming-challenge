@@ -20,6 +20,10 @@ import {
 } from './reference-recovery-policy.js';
 import { appendWagerEvents } from './wager-events.js';
 import { WageringError } from './wagering-error.js';
+import { PersistenceError } from './persistence-error.js';
+
+type RecoveryTerminal = 'PROCESSED' | 'REJECTED' | 'FAILED';
+type RecoveryOutcome = 'SKIPPED' | 'PENDING_REFERENCE' | RecoveryTerminal;
 
 @Injectable()
 export class RecoverPendingReference {
@@ -33,11 +37,11 @@ export class RecoverPendingReference {
     transactionId: string,
     leaseToken: string,
     now = new Date(),
-  ): Promise<'SKIPPED' | 'PENDING_REFERENCE' | 'PROCESSED' | 'REJECTED'> {
+  ): Promise<RecoveryOutcome> {
     const startedAt = performance.now();
     try {
-      const outcome = await this.persistence.transaction(
-        async (transaction) => {
+      const persist = (recordFailure = false) =>
+        this.persistence.transaction<RecoveryOutcome>(async (transaction) => {
           const stored = await transaction.wagers.lockPending(
             transactionId,
             leaseToken,
@@ -54,6 +58,17 @@ export class RecoverPendingReference {
           const wallet = await transaction.wallets.lock(wager.walletId);
           if (!wallet) throw new WageringError('WALLET_NOT_FOUND');
           const attempts = stored.referenceAttempts + 1;
+          if (recordFailure) {
+            wager.markFailed('PROCESSING_FAILED');
+            return this.finish(
+              transaction,
+              stored,
+              wallet,
+              leaseToken,
+              attempts,
+              now,
+            );
+          }
           if (
             now.getTime() >= stored.referenceExpiresAt.getTime() ||
             stored.referenceAttempts >= REFERENCE_MAX_ATTEMPTS
@@ -146,11 +161,18 @@ export class RecoverPendingReference {
               reference.id,
             );
           }
-        },
-      );
+        });
+      let outcome: RecoveryOutcome;
+      try {
+        outcome = await persist();
+      } catch (error) {
+        if (!(error instanceof PersistenceError) || !error.permanent)
+          throw error;
+        outcome = await persist(true);
+      }
       if (outcome === 'PENDING_REFERENCE')
         this.metrics.recordRetry('pending_reference');
-      else if (outcome === 'PROCESSED' || outcome === 'REJECTED')
+      else if (outcome !== 'SKIPPED')
         this.metrics.recordTransaction(outcome, 'reference_recovery');
       return outcome;
     } finally {
@@ -169,7 +191,7 @@ export class RecoverPendingReference {
     attempts: number,
     now: Date,
     referenceId?: string,
-  ): Promise<'PENDING_REFERENCE' | 'REJECTED' | 'PROCESSED'> {
+  ): Promise<'PENDING_REFERENCE' | RecoveryTerminal> {
     if (attempts >= REFERENCE_MAX_ATTEMPTS) {
       stored.wager.markRejected('REFERENCE_NOT_FOUND');
       return this.finish(
@@ -203,9 +225,13 @@ export class RecoverPendingReference {
     now: Date,
     entry?: WalletLedgerEntry,
     referenceId?: string,
-  ): Promise<'PROCESSED' | 'REJECTED'> {
+  ): Promise<RecoveryTerminal> {
     const wager: WagerTransaction = stored.wager;
-    if (wager.status !== 'PROCESSED' && wager.status !== 'REJECTED')
+    if (
+      wager.status !== 'PROCESSED' &&
+      wager.status !== 'REJECTED' &&
+      wager.status !== 'FAILED'
+    )
       throw new InvalidTransactionStateError();
     if (entry) await transaction.wallets.changeBalance(wallet, entry, now);
     await transaction.wagers.updatePending({

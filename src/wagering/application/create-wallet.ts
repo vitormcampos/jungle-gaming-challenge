@@ -113,6 +113,7 @@ export class CreateWallet {
       new WalletBalanceChanged(
         { ...metadata, eventId: randomUUID(), aggregateId: wallet.id },
         wallet,
+        entry,
       ),
       now,
     );

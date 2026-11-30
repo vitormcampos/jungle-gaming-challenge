@@ -68,15 +68,26 @@ it('validates and exposes a reconciled, paginated financial flow', async () => {
   const openingBalance = money('100.00');
   const opened = await http
     .post('/wallets')
-    .send({ playerId, openingBalance })
+    .send({ playerId, initialBalance: openingBalance })
     .expect(201);
-  const wallet = `/wallets/${opened.body.walletId}`;
-  await http.post('/wallets').send({ playerId, openingBalance }).expect(409);
+  const wallet = `/wallets/${opened.body.id}`;
+  expect(opened.body).toEqual({
+    id: expect.any(String),
+    playerId,
+    balance: openingBalance,
+    version: 1,
+  });
+  expect(opened.headers['x-correlation-id']).toBeTruthy();
+
+  await http
+    .post('/wallets')
+    .send({ playerId, initialBalance: openingBalance })
+    .expect(409);
 
   const transactions = '/wagering/transactions';
   const wager = {
     playerId,
-    walletId: opened.body.walletId,
+    walletId: opened.body.id,
     providerId: 'provider',
     gameId: 'game',
     roundId: 'round',
@@ -122,6 +133,7 @@ it('validates and exposes a reconciled, paginated financial flow', async () => {
     .send({ ...wager, externalTransactionId: 'extra' })
     .expect(422);
   expect(rejected.body.failureCode).toBe('INSUFFICIENT_FUNDS');
+
   await http
     .post(transactions)
     .set('Idempotency-Key', 'refund')
@@ -137,14 +149,18 @@ it('validates and exposes a reconciled, paginated financial flow', async () => {
     .get(`${transactions}/${submitted.body.transactionId}`)
     .expect(200);
   await http
-    .get(`${transactions}/external/provider/bet`)
+    .get('/providers/provider/wagering/transactions/bet')
     .expect(200, byId.body);
   await http
-    .get(`${transactions}/external/other/bet`)
+    .get('/providers/other/wagering/transactions/bet')
     .expect(404, { failureCode: 'TRANSACTION_NOT_FOUND' });
 
   const balance = await http.get(wallet).expect(200);
-  expect(balance.body).toMatchObject({ balance: money('20.00'), version: '2' });
+  expect(balance.body).toMatchObject({
+    id: opened.body.id,
+    balance: money('20.00'),
+    version: 2,
+  });
 
   const first = await http
     .get(`${wallet}/ledger`)
@@ -167,7 +183,7 @@ it('validates and exposes a reconciled, paginated financial flow', async () => {
     calculatedBalance: money('20.00'),
     difference: money('0.00'),
     consistent: true,
-    entryCount: '2',
+    checkedEntries: 2,
   });
 });
 
@@ -176,9 +192,9 @@ it('recovers an HTTP reversal after its referenced wager arrives', async () => {
   const playerId = randomUUID();
   const opened = await http
     .post('/wallets')
-    .send({ playerId, openingBalance: money('100.00') })
+    .send({ playerId, initialBalance: money('100.00') })
     .expect(201);
-  const walletId: string = opened.body.walletId;
+  const walletId: string = opened.body.id;
   const referenceExternalTransactionId = 'late-bet-' + randomUUID();
   const refund = {
     playerId,
@@ -246,10 +262,12 @@ it('recovers an HTTP reversal after its referenced wager arrives', async () => {
     ],
   );
   expect(await worker.processDue(due)).toBe(1);
+
   const current = await http
     .get(`/wagering/transactions/${pending.body.transactionId}`)
     .expect(200);
   expect(current.body.status).toBe('PROCESSED');
+
   await http
     .post('/wagering/transactions')
     .set('Idempotency-Key', refundIdempotencyKey)
@@ -259,15 +277,90 @@ it('recovers an HTTP reversal after its referenced wager arrives', async () => {
   const balance = await http.get(`/wallets/${walletId}`).expect(200);
   expect(balance.body).toMatchObject({
     balance: money('100.00'),
-    version: '3',
+    version: 3,
   });
   const reconciliation = await http
     .post(`/wallets/${walletId}/reconciliation`)
     .expect(200);
   expect(reconciliation.body).toMatchObject({
     consistent: true,
-    entryCount: '3',
+    checkedEntries: 3,
   });
+});
+
+it('returns an audited FAILED result as 500 and preserves its snapshot on retry', async () => {
+  const http = request(app!.getHttpServer());
+  const playerId = randomUUID();
+  const opened = await http
+    .post('/wallets')
+    .send({ playerId, initialBalance: money('100.00') })
+    .expect(201);
+  const walletId: string = opened.body.id;
+  await using orm = await MikroORM.init(
+    postgresConfig(container!.getConnectionUri()),
+  );
+  const em = orm.em.fork();
+  await em.execute(`CREATE FUNCTION http_permanent_debit() RETURNS trigger LANGUAGE plpgsql AS $$
+    BEGIN RAISE EXCEPTION 'storage cannot represent debit' USING ERRCODE = '22001'; END $$`);
+  await em.execute(
+    'CREATE TRIGGER http_permanent_debit BEFORE INSERT ON wallet_ledger_entries FOR EACH ROW EXECUTE FUNCTION http_permanent_debit()',
+  );
+
+  const command = {
+    walletId,
+    playerId,
+    providerId: 'provider',
+    externalTransactionId: randomUUID(),
+    roundId: 'round',
+    gameId: 'game',
+    kind: 'BET',
+    money: money('20.00'),
+  };
+  const submit = () =>
+    http
+      .post('/wagering/transactions')
+      .set('Idempotency-Key', command.externalTransactionId)
+      .send(command);
+  let failed;
+  try {
+    failed = await submit().expect(500);
+    expect(failed.body).toMatchObject({
+      status: 'FAILED',
+      failureCode: 'PROCESSING_FAILED',
+      balance: money('100.00'),
+      idempotentReplay: false,
+    });
+    expect(failed.headers['x-correlation-id']).toBeTruthy();
+  } finally {
+    await em.execute(
+      'DROP TRIGGER http_permanent_debit ON wallet_ledger_entries',
+    );
+    await em.execute('DROP FUNCTION http_permanent_debit()');
+  }
+  await submit().expect(500, { ...failed.body, idempotentReplay: true });
+
+  const current = await http
+    .get(`/wagering/transactions/${failed.body.transactionId}`)
+    .expect(200);
+  expect(current.body).toMatchObject({
+    status: 'FAILED',
+    failureCode: 'PROCESSING_FAILED',
+  });
+  const reconciliation = await http
+    .post(`/wallets/${walletId}/reconciliation`)
+    .expect(200);
+  expect(reconciliation.body).toMatchObject({
+    storedBalance: money('100.00'),
+    calculatedBalance: money('100.00'),
+    consistent: true,
+    checkedEntries: 1,
+  });
+  expect(
+    await em.execute(
+      'SELECT event_type FROM outbox_messages WHERE aggregate_id = ?',
+      [failed.body.transactionId],
+    ),
+  ).toEqual([{ event_type: 'WagerTransactionFailed' }]);
 });
 
 it('maps exhausted SQL retries to a retryable 503 and reports discrepancies without repair', async () => {
@@ -275,9 +368,9 @@ it('maps exhausted SQL retries to a retryable 503 and reports discrepancies with
   const playerId = randomUUID();
   const opened = await http
     .post('/wallets')
-    .send({ playerId, openingBalance: money('100.00') })
+    .send({ playerId, initialBalance: money('100.00') })
     .expect(201);
-  const walletId: string = opened.body.walletId;
+  const walletId: string = opened.body.id;
 
   await using orm = await MikroORM.init(
     postgresConfig(container!.getConnectionUri()),
@@ -317,6 +410,7 @@ it('maps exhausted SQL retries to a retryable 503 and reports discrepancies with
 
   const submitted = await submit().expect(200);
   expect(submitted.body.idempotentReplay).toBe(false);
+
   const reconciled = await http
     .post(`/wallets/${walletId}/reconciliation`)
     .expect(200);
@@ -340,6 +434,7 @@ it('maps exhausted SQL retries to a retryable 503 and reports discrepancies with
   });
   const metrics = await http.get('/metrics').expect(200);
   expect(metrics.text).toContain('wager_reconciliation_mismatches_total 1');
+
   const unchanged = await http.get(`/wallets/${walletId}`).expect(200);
   expect(unchanged.body.balance).toEqual(money('81.00'));
 });

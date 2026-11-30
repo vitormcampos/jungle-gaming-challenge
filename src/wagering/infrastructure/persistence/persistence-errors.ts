@@ -22,6 +22,8 @@ export function translatePersistenceError(error: unknown): never {
           'ECONNRESET',
           'ETIMEDOUT',
         ].includes(code),
+      // Deterministic storage failure, unlike unknown errors or invariant violations.
+      code === '22001',
     );
   }
   if (error instanceof ValidationError) throw new PersistenceError(false);

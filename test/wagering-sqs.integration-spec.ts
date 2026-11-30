@@ -26,14 +26,17 @@ import { validateEnvironment } from '../src/config/environment.js';
 import { CreateWallet } from '../src/wagering/application/create-wallet.js';
 import { ProcessWagerTransaction } from '../src/wagering/application/process-wager-transaction.js';
 import { MikroWageringPersistence } from '../src/wagering/infrastructure/persistence/mikro-wagering-persistence.js';
-import { stubWagerMetrics } from './fixtures/wager-metrics.js';
-const metrics = stubWagerMetrics();
+import { wagerRequestInput } from '../src/wagering/presentation/wager-request-input.js';
 import { postgresConfig } from '../db/postgres.config.js';
 import { HealthModule } from '../src/health/health.module.js';
 import { PendingReferenceRecoveryService } from '../src/wagering/tasks/pending-reference-recovery.service.js';
 import { OutboxRelay } from '../src/wagering/infrastructure/sqs/outbox-relay.js';
 import { WagerConsumer } from '../src/wagering/infrastructure/sqs/wager-consumer.js';
 import { WagerQueues } from '../src/wagering/infrastructure/sqs/wager-queues.js';
+import { waitFor } from './fixtures/wait-for.js';
+import { stubWagerMetrics } from './fixtures/wager-metrics.js';
+
+const metrics = stubWagerMetrics();
 
 let pg: StartedPostgreSqlContainer | undefined;
 let sqs: StartedTestContainer | undefined;
@@ -129,10 +132,11 @@ async function send(body: object, walletId: string) {
 it('commits Inbox with finance and a restarted consumer acks redelivery', async () => {
   const wallet = await open();
   const envelope = {
-    version: 1,
+    type: 'WagerTransactionRequested',
+    occurredAt: new Date().toISOString(),
     messageId: randomUUID(),
-    idempotencyKey: randomUUID(),
-    payload: {
+    data: {
+      idempotencyKey: randomUUID(),
       walletId: wallet.walletId,
       playerId: wallet.playerId,
       providerId: 'ministack',
@@ -182,7 +186,7 @@ it('commits Inbox with finance and a restarted consumer acks redelivery', async 
   await consumer().receiveOnce(1);
 
   await send(
-    { ...envelope, payload: { ...envelope.payload, money: money('1.00') } },
+    { ...envelope, data: { ...envelope.data, money: money('1.00') } },
     randomUUID(),
   );
   for (let i = 0; i < 6; i++) await consumer().receiveOnce();
@@ -202,10 +206,11 @@ it('commits Inbox with finance and a restarted consumer acks redelivery', async 
 it('rolls Inbox back on infrastructure failure and later commits and acks a business rejection', async () => {
   const wallet = await open();
   const command = {
-    version: 1,
+    type: 'WagerTransactionRequested',
+    occurredAt: new Date().toISOString(),
     messageId: randomUUID(),
-    idempotencyKey: randomUUID(),
-    payload: {
+    data: {
+      idempotencyKey: randomUUID(),
       walletId: wallet.walletId,
       playerId: wallet.playerId,
       providerId: 'ministack',
@@ -237,7 +242,7 @@ it('rolls Inbox back on infrastructure failure and later commits and acks a busi
     expect(
       await em.execute(
         'SELECT status FROM wager_transactions WHERE external_transaction_id = ?',
-        [command.payload.externalTransactionId],
+        [command.data.externalTransactionId],
       ),
     ).toEqual([]);
   } finally {
@@ -247,7 +252,7 @@ it('rolls Inbox back on infrastructure failure and later commits and acks a busi
     await em.execute('DROP FUNCTION integration_break_rejection()');
   }
 
-  await vi.waitFor(
+  await waitFor(
     async () => {
       await consumer().receiveOnce();
       expect(
@@ -263,7 +268,7 @@ it('rolls Inbox back on infrastructure failure and later commits and acks a busi
   expect(
     await em.execute(
       'SELECT status, failure_code FROM wager_transactions WHERE external_transaction_id = ?',
-      [command.payload.externalTransactionId],
+      [command.data.externalTransactionId],
     ),
   ).toEqual([{ status: 'REJECTED', failure_code: 'INSUFFICIENT_FUNDS' }]);
   expect(
@@ -304,10 +309,11 @@ it('stops polling on shutdown and drains a financial command already in flight',
   const messageId = randomUUID();
   await send(
     {
-      version: 1,
+      type: 'WagerTransactionRequested',
+      occurredAt: new Date().toISOString(),
       messageId,
-      idempotencyKey: randomUUID(),
-      payload: {
+      data: {
+        idempotencyKey: randomUUID(),
         walletId: wallet.walletId,
         playerId: wallet.playerId,
         providerId: 'ministack',
@@ -335,7 +341,7 @@ it('stops polling on shutdown and drains a financial command already in flight',
       wallet.walletId,
     ]);
     worker.onApplicationBootstrap();
-    await vi.waitFor(() => expect(execute).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(execute).toHaveBeenCalledTimes(1));
 
     let drained = false;
     shutdown = worker.beforeApplicationShutdown().then(() => {
@@ -417,7 +423,14 @@ it('publishes committed rows with two competing relays and no duplicates under a
         aggregateId: wallet.walletId,
         version: 1,
         correlationId: expect.any(String),
-        payload: expect.objectContaining({ balance: money('100.00') }),
+        data: expect.objectContaining({
+          transactionId: expect.any(String),
+          direction: 'CREDIT',
+          money: money('100.00'),
+          balanceBefore: money('0.00'),
+          balanceAfter: money('100.00'),
+          walletVersion: 1,
+        }),
       }),
       expect.objectContaining({
         eventType: 'WagerTransactionProcessed',
@@ -496,6 +509,271 @@ it('backs off on broker failure and republishes the same eventId after a post-se
       [retry.event_id],
     ),
   ).toEqual([{ attempts: 3 }]);
+});
+
+it('publishes already committed legacy event envelopes without losing their eventId', async () => {
+  const wallet = await open();
+  const em = orm.em.fork();
+  await em.execute(
+    "UPDATE outbox_messages SET available_at = now() + interval '1 day' WHERE published_at IS NULL",
+  );
+  const eventId = randomUUID();
+  const legacy = {
+    eventId,
+    aggregateId: wallet.walletId,
+    eventType: 'WalletBalanceChanged',
+    version: 1,
+    correlationId: randomUUID(),
+    occurredAt: new Date().toISOString(),
+    payload: {
+      walletId: wallet.walletId,
+      playerId: wallet.playerId,
+      balance: money('100.00'),
+      version: '1',
+    },
+  };
+  await em.execute(
+    `INSERT INTO outbox_messages (event_id, aggregate_id, event_type, version, payload, created_at, available_at)
+    VALUES (?, ?, ?, 1, ?::jsonb, now(), now())`,
+    [eventId, wallet.walletId, legacy.eventType, JSON.stringify(legacy)],
+  );
+  expect(await new OutboxRelay(orm.em, queues, metrics).publishOnce()).toBe(
+    true,
+  );
+  expect(await drainEvents()).toContainEqual(legacy);
+  expect(
+    await em.execute(
+      'SELECT event_id FROM outbox_messages WHERE event_id = ? AND published_at IS NOT NULL',
+      [eventId],
+    ),
+  ).toEqual([{ event_id: eventId }]);
+  expect(
+    await em.execute(
+      `SELECT balance::text,
+    (SELECT sum(CASE direction WHEN 'CREDIT' THEN amount ELSE -amount END)::text FROM wallet_ledger_entries WHERE wallet_id = wallets.id) AS ledger
+    FROM wallets WHERE id = ?`,
+      [wallet.walletId],
+    ),
+  ).toEqual([{ balance: '100.00', ledger: '100.00' }]);
+});
+
+function requested(wallet: { walletId: string; playerId: string }) {
+  return {
+    messageId: randomUUID(),
+    type: 'WagerTransactionRequested',
+    occurredAt: new Date().toISOString(),
+    data: {
+      walletId: wallet.walletId,
+      playerId: wallet.playerId,
+      providerId: 'permanent-test',
+      externalTransactionId: randomUUID(),
+      idempotencyKey: randomUUID(),
+      gameId: 'game',
+      roundId: 'round',
+      kind: 'BET',
+      money: money('20.00'),
+    },
+  };
+}
+
+it('audits a permanent storage failure atomically, ACKs it and replays its original snapshot', async () => {
+  const wallet = await open();
+  const envelope = requested(wallet);
+  const em = orm.em.fork();
+  await em.execute(`CREATE FUNCTION fail_permanent_debit() RETURNS trigger LANGUAGE plpgsql AS $$
+    BEGIN IF NEW.direction = 'DEBIT' THEN RAISE EXCEPTION 'deterministic storage failure' USING ERRCODE = '22001'; END IF; RETURN NEW; END $$`);
+  await em.execute(
+    `CREATE TRIGGER fail_permanent_debit BEFORE INSERT ON wallet_ledger_entries FOR EACH ROW EXECUTE FUNCTION fail_permanent_debit()`,
+  );
+  try {
+    await send(envelope, wallet.walletId);
+    await consumer().receiveOnce(1);
+  } finally {
+    await em.execute(
+      'DROP TRIGGER fail_permanent_debit ON wallet_ledger_entries',
+    );
+    await em.execute('DROP FUNCTION fail_permanent_debit()');
+  }
+  const [row] = await em.execute<
+    {
+      id: string;
+      status: string;
+      failure_code: string;
+      response_snapshot: object;
+    }[]
+  >(
+    'SELECT id, status, failure_code, response_snapshot FROM wager_transactions WHERE provider_id = ? AND external_transaction_id = ?',
+    [envelope.data.providerId, envelope.data.externalTransactionId],
+  );
+  expect(row).toMatchObject({
+    status: 'FAILED',
+    failure_code: 'PROCESSING_FAILED',
+    response_snapshot: { balance: money('100.00') },
+  });
+  expect(
+    await em.execute(
+      'SELECT message_id FROM inbox_messages WHERE message_id = ?',
+      [envelope.messageId],
+    ),
+  ).toHaveLength(1);
+  expect(
+    await em.execute(
+      'SELECT transaction_id FROM wager_idempotency_keys WHERE provider_id = ? AND idempotency_key = ?',
+      [envelope.data.providerId, envelope.data.idempotencyKey],
+    ),
+  ).toEqual([{ transaction_id: row.id }]);
+  expect(
+    await em.execute(
+      'SELECT event_type FROM outbox_messages WHERE aggregate_id = ?',
+      [row.id],
+    ),
+  ).toEqual([{ event_type: 'WagerTransactionFailed' }]);
+  const processor = new ProcessWagerTransaction(
+    new MikroWageringPersistence(orm.em, metrics),
+    metrics,
+  );
+  const command = wagerRequestInput(envelope).command;
+  await processor.execute({
+    ...command,
+    kind: 'WIN',
+    externalTransactionId: randomUUID(),
+    idempotencyKey: randomUUID(),
+    money: money('10.00'),
+  });
+  await expect(processor.execute(command)).resolves.toMatchObject({
+    status: 'FAILED',
+    failureCode: 'PROCESSING_FAILED',
+    balance: money('100.00'),
+    idempotentReplay: true,
+  });
+  await send(
+    { ...envelope, occurredAt: '2026-07-29T15:00:00.000Z' },
+    wallet.walletId,
+  );
+  await consumer().receiveOnce(1);
+  const { Messages } = await queues.client.send(
+    new ReceiveMessageCommand({ QueueUrl: await queues.commandUrl() }),
+  );
+  expect(Messages ?? []).toHaveLength(0);
+  expect(
+    await em.execute(
+      `SELECT balance::text, version::text,
+    (SELECT sum(CASE direction WHEN 'CREDIT' THEN amount ELSE -amount END)::text FROM wallet_ledger_entries WHERE wallet_id = wallets.id) AS ledger,
+    (SELECT count(*)::int FROM wallet_ledger_entries WHERE wallet_id = wallets.id) AS entries FROM wallets WHERE id = ?`,
+      [wallet.walletId],
+    ),
+  ).toEqual([
+    { balance: '110.00', ledger: '110.00', entries: 2, version: '2' },
+  ]);
+  expect(
+    await em.execute(
+      'SELECT id FROM wager_transactions WHERE wallet_id = ? AND status = ?',
+      [wallet.walletId, 'FAILED'],
+    ),
+  ).toHaveLength(1);
+});
+
+it('does not ACK when the permanent failure audit also cannot commit and redrives to DLQ', async () => {
+  const wallet = await open();
+  const envelope = requested(wallet);
+  const em = orm.em.fork();
+  const suffix = randomUUID();
+  const isolated = new WagerQueues(
+    new ConfigService(
+      validateEnvironment({
+        NODE_ENV: 'test',
+        DATABASE_URL: pg!.getConnectionUri(),
+        AWS_ENDPOINT_URL: `http://${sqs!.getHost()}:${sqs!.getMappedPort(4566)}`,
+        AWS_ACCESS_KEY_ID: 'test',
+        AWS_SECRET_ACCESS_KEY: 'test',
+        WAGER_TRANSACTIONS_QUEUE_NAME: `audit-${suffix}.fifo`,
+        WAGER_TRANSACTIONS_DLQ_NAME: `audit-dlq-${suffix}.fifo`,
+      }),
+    ),
+  );
+  const worker = new WagerConsumer(
+    isolated,
+    new ProcessWagerTransaction(
+      new MikroWageringPersistence(orm.em, metrics),
+      metrics,
+    ),
+    metrics,
+  );
+  const visibility: number[] = [];
+  let acknowledgements = 0;
+  isolated.client.middlewareStack.add(
+    (next, context) => async (args) => {
+      if (context.commandName === 'ChangeMessageVisibilityCommand')
+        visibility.push(
+          (args.input as { VisibilityTimeout: number }).VisibilityTimeout,
+        );
+      if (context.commandName === 'DeleteMessageCommand') acknowledgements++;
+      return next(args);
+    },
+    { step: 'initialize', name: 'auditBoundary' },
+  );
+  await em.execute(`CREATE FUNCTION fail_permanent_audit() RETURNS trigger LANGUAGE plpgsql AS $$
+    BEGIN RAISE EXCEPTION 'audit unavailable' USING ERRCODE = '22001'; END $$`);
+  await em.execute(
+    `CREATE TRIGGER fail_permanent_audit BEFORE INSERT ON outbox_messages FOR EACH STATEMENT EXECUTE FUNCTION fail_permanent_audit()`,
+  );
+  try {
+    await isolated.client.send(
+      new SendMessageCommand({
+        QueueUrl: await isolated.commandUrl(),
+        MessageBody: JSON.stringify(envelope),
+        MessageGroupId: wallet.walletId,
+        MessageDeduplicationId: envelope.messageId,
+      }),
+    );
+    // Broker redrive is asynchronous; keep the injected failure active until DLQ delivery is observed.
+    await waitFor(
+      async () => {
+        await worker.receiveOnce();
+        const { Messages } = await queues.client.send(
+          new ReceiveMessageCommand({
+            QueueUrl: await isolated.deadLetterUrl(),
+            MaxNumberOfMessages: 10,
+            WaitTimeSeconds: 1,
+          }),
+        );
+        expect(
+          Messages?.some((message) =>
+            message.Body?.includes(envelope.messageId),
+          ),
+        ).toBe(true);
+      },
+      { timeout: 15_000, interval: 100 },
+    );
+    expect(visibility.length).toBeGreaterThanOrEqual(5);
+    expect(visibility.every((seconds) => seconds === 0)).toBe(true);
+    expect(acknowledgements).toBe(0);
+  } finally {
+    isolated.client.middlewareStack.remove('auditBoundary');
+    isolated.onApplicationShutdown();
+    await em.execute('DROP TRIGGER fail_permanent_audit ON outbox_messages');
+    await em.execute('DROP FUNCTION fail_permanent_audit()');
+  }
+  expect(
+    await em.execute(
+      'SELECT message_id FROM inbox_messages WHERE message_id = ?',
+      [envelope.messageId],
+    ),
+  ).toHaveLength(0);
+  expect(
+    await em.execute(
+      'SELECT id FROM wager_transactions WHERE provider_id = ? AND external_transaction_id = ?',
+      [envelope.data.providerId, envelope.data.externalTransactionId],
+    ),
+  ).toHaveLength(0);
+  expect(
+    await em.execute(
+      `SELECT balance::text, version::text,
+    (SELECT sum(CASE direction WHEN 'CREDIT' THEN amount ELSE -amount END)::text FROM wallet_ledger_entries WHERE wallet_id = wallets.id) AS ledger
+    FROM wallets WHERE id = ?`,
+      [wallet.walletId],
+    ),
+  ).toEqual([{ balance: '100.00', ledger: '100.00', version: '1' }]);
 });
 
 it('reports PostgreSQL and SQS readiness independently', async () => {

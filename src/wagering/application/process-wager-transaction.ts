@@ -15,6 +15,7 @@ import {
 } from './ports/wagering-persistence.js';
 import { wagerPayloadHash } from './wager-payload-hash.js';
 import { WageringError } from './wagering-error.js';
+import { PersistenceError } from './persistence-error.js';
 import type {
   ProcessWagerCommand,
   WagerResult,
@@ -62,96 +63,112 @@ export class ProcessWagerTransaction {
     const source = messageId === undefined ? 'http' : 'sqs';
     const startedAt = performance.now();
     try {
-      const result = await this.persistence.transaction(async (transaction) => {
-        const wager = WagerTransaction.create({ ...input, id, money });
-        if (messageId !== undefined) {
-          const inboxHash = createHash('sha256')
-            .update(JSON.stringify([payloadHash, input.idempotencyKey]))
-            .digest('hex');
-          const reservation = await transaction.inbox.reserve(
-            CONSUMER_NAME,
-            messageId,
-            inboxHash,
-          );
-          if (reservation === 'CONFLICT')
-            throw new WageringError('INBOX_PAYLOAD_CONFLICT');
-          if (reservation === 'DUPLICATE') return null;
-        }
-        const replay = await this.findReplay(transaction, input, payloadHash);
-        if (replay) return replay;
-        const wallet = await transaction.wallets.lock(wager.walletId);
-        if (!wallet) throw new WageringError('WALLET_NOT_FOUND');
-        // A competing submission may have committed while we waited for the wallet.
-        const replayAfterLock = await this.findReplay(
-          transaction,
-          input,
-          payloadHash,
-        );
-        if (replayAfterLock) return replayAfterLock;
-        const now = new Date();
-        let reference: WagerTransaction | undefined;
-        let entry: WalletLedgerEntry | undefined;
-        try {
-          if (wager.playerId !== wallet.playerId)
-            throw new WagerRuleError(
-              'WALLET_PLAYER_MISMATCH',
-              'Wallet does not belong to player',
+      const persist = (recordFailure = false) =>
+        this.persistence.transaction(async (transaction) => {
+          const wager = WagerTransaction.create({ ...input, id, money });
+          if (messageId !== undefined) {
+            const inboxHash = createHash('sha256')
+              .update(JSON.stringify([payloadHash, input.idempotencyKey]))
+              .digest('hex');
+            const reservation = await transaction.inbox.reserve(
+              CONSUMER_NAME,
+              messageId,
+              inboxHash,
             );
-          if (wager.money.currency !== wallet.currency)
-            throw new CurrencyMismatchError();
-          reference = await this.findReference(transaction, wager, input);
-          if (wager.requiresReference() && !reference?.isTerminal()) {
-            if (reference) wager.validateReferenceTarget(reference);
-            wager.markPendingReference();
-          } else
-            entry = wallet.apply(wager, {
-              ledgerEntryId: randomUUID(),
-              referencedTransaction: reference,
-            });
-        } catch (error) {
-          if (!(
-            error instanceof WagerRuleError ||
-            error instanceof CurrencyMismatchError
-          ))
-            throw error;
-          wager.markRejected(
-            error instanceof CurrencyMismatchError
-              ? 'CURRENCY_MISMATCH'
-              : error.failureCode,
+            if (reservation === 'CONFLICT')
+              throw new WageringError('INBOX_PAYLOAD_CONFLICT');
+            if (reservation === 'DUPLICATE') return null;
+          }
+          const replay = await this.findReplay(transaction, input, payloadHash);
+          if (replay) return replay;
+          const wallet = await transaction.wallets.lock(wager.walletId);
+          if (!wallet) throw new WageringError('WALLET_NOT_FOUND');
+          // A competing submission may have committed while we waited for the wallet.
+          const replayAfterLock = await this.findReplay(
+            transaction,
+            input,
+            payloadHash,
           );
-        }
-        if (entry) await transaction.wallets.changeBalance(wallet, entry, now);
-        const snapshot: WagerSnapshot = {
-          transactionId: wager.id,
-          walletId: wallet.id,
-          status: wager.status,
-          balance:
-            wager.playerId === wallet.playerId ? wallet.balance.toJSON() : null,
-          ...(wager.failureCode ? { failureCode: wager.failureCode } : {}),
-        };
-        const pending = wager.status === 'PENDING_REFERENCE';
-        transaction.wagers.insert({
-          wager,
-          now,
-          payloadHash,
-          responseSnapshot: snapshot,
-          referenceTransactionId: reference?.id,
-          referenceNextAttemptAt: pending
-            ? new Date(now.getTime() + REFERENCE_INITIAL_DELAY_MS)
-            : undefined,
-          referenceExpiresAt: pending
-            ? new Date(now.getTime() + REFERENCE_TTL_MS)
-            : undefined,
+          if (replayAfterLock) return replayAfterLock;
+          const now = new Date();
+          let reference: WagerTransaction | undefined;
+          let entry: WalletLedgerEntry | undefined;
+          try {
+            if (recordFailure) wager.markFailed('PROCESSING_FAILED');
+            else {
+              if (wager.playerId !== wallet.playerId)
+                throw new WagerRuleError(
+                  'WALLET_PLAYER_MISMATCH',
+                  'Wallet does not belong to player',
+                );
+              if (wager.money.currency !== wallet.currency)
+                throw new CurrencyMismatchError();
+              reference = await this.findReference(transaction, wager, input);
+              if (wager.requiresReference() && !reference?.isTerminal()) {
+                if (reference) wager.validateReferenceTarget(reference);
+                wager.markPendingReference();
+              } else
+                entry = wallet.apply(wager, {
+                  ledgerEntryId: randomUUID(),
+                  referencedTransaction: reference,
+                });
+            }
+          } catch (error) {
+            if (!(
+              error instanceof WagerRuleError ||
+              error instanceof CurrencyMismatchError
+            ))
+              throw error;
+            wager.markRejected(
+              error instanceof CurrencyMismatchError
+                ? 'CURRENCY_MISMATCH'
+                : error.failureCode,
+            );
+          }
+          if (entry)
+            await transaction.wallets.changeBalance(wallet, entry, now);
+          const snapshot: WagerSnapshot = {
+            transactionId: wager.id,
+            walletId: wallet.id,
+            status: wager.status,
+            balance:
+              wager.playerId === wallet.playerId
+                ? wallet.balance.toJSON()
+                : null,
+            ...(wager.failureCode ? { failureCode: wager.failureCode } : {}),
+          };
+          const pending = wager.status === 'PENDING_REFERENCE';
+          transaction.wagers.insert({
+            wager,
+            now,
+            payloadHash,
+            responseSnapshot: snapshot,
+            referenceTransactionId: reference?.id,
+            referenceNextAttemptAt: pending
+              ? new Date(now.getTime() + REFERENCE_INITIAL_DELAY_MS)
+              : undefined,
+            referenceExpiresAt: pending
+              ? new Date(now.getTime() + REFERENCE_TTL_MS)
+              : undefined,
+          });
+          transaction.wagers.bindKey(
+            input.providerId,
+            input.idempotencyKey,
+            wager.id,
+          );
+          if (entry) transaction.ledger.append(entry, now);
+          appendWagerEvents(transaction, input, wager, wallet, now, entry);
+          return { ...snapshot, idempotentReplay: false };
         });
-        transaction.wagers.bindKey(
-          input.providerId,
-          input.idempotencyKey,
-          wager.id,
-        );
-        if (entry) transaction.ledger.append(entry, now);
-        appendWagerEvents(transaction, input, wager, wallet, now, entry);
-        return { ...snapshot, idempotentReplay: false };
-      });
+      let result: WagerResult | null;
+      try {
+        result = await persist();
+      } catch (error) {
+        if (!(error instanceof PersistenceError) || !error.permanent)
+          throw error;
+        // The first transaction rolled back. A fresh scope rechecks Inbox/replay/lock before auditing FAILED.
+        result = await persist(true);
+      }
       if (result === null) this.metrics.recordDuplicate('inbox');
       else if (result.idempotentReplay)
         this.metrics.recordDuplicate('idempotency');
