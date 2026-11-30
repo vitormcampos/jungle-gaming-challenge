@@ -1,4 +1,4 @@
-import { DriverException } from '@mikro-orm/core';
+import { PersistenceError } from '../../application/persistence-error.js';
 import {
   BadRequestException,
   Catch,
@@ -10,11 +10,11 @@ import type { Response } from 'express';
 import { WageringError } from '../../application/wagering-error.js';
 import { DomainError } from '../../domain/domain-error.js';
 
-@Catch(BadRequestException, WageringError, DomainError, DriverException)
+@Catch(BadRequestException, WageringError, DomainError, PersistenceError)
 export class WageringHttpFilter implements ExceptionFilter {
   private readonly logger = new Logger(WageringHttpFilter.name);
   catch(
-    error: BadRequestException | WageringError | DomainError | DriverException,
+    error: BadRequestException | WageringError | DomainError | PersistenceError,
     host: ArgumentsHost,
   ): void {
     const http = host.switchToHttp();
@@ -27,22 +27,8 @@ export class WageringHttpFilter implements ExceptionFilter {
       return;
     }
 
-    if (error instanceof DriverException) {
-      const code = error.code ?? '';
-      const transient =
-        code.startsWith('08') ||
-        [
-          '40P01',
-          '40001',
-          '55P03',
-          '57P01',
-          '57P02',
-          '57P03',
-          '53300',
-          'ECONNREFUSED',
-          'ECONNRESET',
-          'ETIMEDOUT',
-        ].includes(code);
+    if (error instanceof PersistenceError) {
+      const { transient } = error;
 
       const statusCode = transient ? 503 : 500;
       const failureCode = transient
@@ -68,8 +54,7 @@ export class WageringHttpFilter implements ExceptionFilter {
             ? 500
             : 400;
 
-    const responseFailureCode =
-      status === 500 ? 'INTERNAL_ERROR' : failureCode;
+    const responseFailureCode = status === 500 ? 'INTERNAL_ERROR' : failureCode;
     this.logFailure(correlationId, responseFailureCode, status, error.name);
     response.status(status).json({ failureCode: responseFailureCode });
   }

@@ -2,19 +2,18 @@ import {
   Inject,
   Injectable,
   Logger,
-  Optional,
   type BeforeApplicationShutdown,
   type OnApplicationBootstrap,
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { SchedulerRegistry } from '@nestjs/schedule';
 import type { AppEnvironment } from '../../config/environment.js';
-import { ProcessWagerTransaction } from '../application/process-wager-transaction.js';
+import { RecoverPendingReference } from '../application/recover-pending-reference.js';
 import { WagerMetrics } from '../observability/wager-metrics.service.js';
 import {
-  PendingReferenceClaimRepository,
+  PendingReferenceClaims,
   type PendingReferenceClaim,
-} from '../infrastructure/persistence/pending-reference-claim.repository.js';
+} from '../application/ports/pending-reference-claims.js';
 
 const REFERENCE_RECOVERY_INTERVAL = 'pending-reference-recovery';
 
@@ -26,15 +25,15 @@ export class PendingReferenceRecoveryService
   private running?: Promise<void>;
 
   constructor(
-    @Inject(PendingReferenceClaimRepository)
-    private readonly claims: PendingReferenceClaimRepository,
-    @Inject(ProcessWagerTransaction)
-    private readonly process: ProcessWagerTransaction,
+    @Inject(PendingReferenceClaims)
+    private readonly claims: PendingReferenceClaims,
+    @Inject(RecoverPendingReference)
+    private readonly recovery: RecoverPendingReference,
     @Inject(ConfigService)
     private readonly config: ConfigService<AppEnvironment, true>,
     @Inject(SchedulerRegistry)
     private readonly schedulerRegistry: SchedulerRegistry,
-    @Optional() @Inject(WagerMetrics) private readonly metrics?: WagerMetrics,
+    @Inject(WagerMetrics) private readonly metrics: WagerMetrics,
   ) {}
 
   onApplicationBootstrap(): void {
@@ -75,7 +74,7 @@ export class PendingReferenceRecoveryService
   ): Promise<void> {
     const pendingAgeMs = Math.max(0, now.getTime() - claim.createdAt.getTime());
     try {
-      const outcome = await this.process.processPendingReference(
+      const outcome = await this.recovery.execute(
         claim.transactionId,
         claim.leaseToken,
         now,
@@ -90,7 +89,7 @@ export class PendingReferenceRecoveryService
         outcome,
       });
     } catch (error) {
-      this.metrics?.recordRetry('pending_reference');
+      this.metrics.recordRetry('pending_reference');
       // Let the lease expire so a transient failure can be retried later.
       this.logger.warn('pending_reference_retryable_failure', {
         event: 'pending_reference_retryable_failure',

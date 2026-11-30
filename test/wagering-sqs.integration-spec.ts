@@ -25,6 +25,9 @@ import {
 import { validateEnvironment } from '../src/config/environment.js';
 import { CreateWallet } from '../src/wagering/application/create-wallet.js';
 import { ProcessWagerTransaction } from '../src/wagering/application/process-wager-transaction.js';
+import { MikroWageringPersistence } from '../src/wagering/infrastructure/persistence/mikro-wagering-persistence.js';
+import { stubWagerMetrics } from './fixtures/wager-metrics.js';
+const metrics = stubWagerMetrics();
 import { postgresConfig } from '../db/postgres.config.js';
 import { HealthModule } from '../src/health/health.module.js';
 import { PendingReferenceRecoveryService } from '../src/wagering/tasks/pending-reference-recovery.service.js';
@@ -95,12 +98,22 @@ afterAll(async () => {
 });
 
 const open = () =>
-  new CreateWallet(orm.em).execute({
+  new CreateWallet(
+    new MikroWageringPersistence(orm.em, metrics),
+    metrics,
+  ).execute({
     playerId: randomUUID(),
     openingBalance: money('100.00'),
   });
 const consumer = () =>
-  new WagerConsumer(queues, new ProcessWagerTransaction(orm.em));
+  new WagerConsumer(
+    queues,
+    new ProcessWagerTransaction(
+      new MikroWageringPersistence(orm.em, metrics),
+      metrics,
+    ),
+    metrics,
+  );
 
 async function send(body: object, walletId: string) {
   await queues.client.send(
@@ -309,9 +322,12 @@ it('stops polling on shutdown and drains a financial command already in flight',
   );
   const blocker = orm.em.fork();
   await blocker.begin();
-  const processor = new ProcessWagerTransaction(orm.em);
+  const processor = new ProcessWagerTransaction(
+    new MikroWageringPersistence(orm.em, metrics),
+    metrics,
+  );
   const execute = vi.spyOn(processor, 'execute');
-  const worker = new WagerConsumer(queues, processor);
+  const worker = new WagerConsumer(queues, processor, metrics);
   let shutdown: Promise<void> | undefined;
 
   try {
@@ -381,11 +397,11 @@ it('publishes committed rows with two competing relays and no duplicates under a
     `UPDATE outbox_messages SET available_at = now() + interval '1 day' WHERE published_at IS NULL`,
   );
   const wallet = await open();
-  const first = new OutboxRelay(orm.em, queues);
+  const first = new OutboxRelay(orm.em, queues, metrics);
   await using secondOrm = await MikroORM.init(
     postgresConfig(pg!.getConnectionUri()),
   );
-  const second = new OutboxRelay(secondOrm.em, queues);
+  const second = new OutboxRelay(secondOrm.em, queues, metrics);
 
   expect(
     await Promise.all([first.publishOnce(), second.publishOnce()]),
@@ -424,7 +440,7 @@ it('publishes committed rows with two competing relays and no duplicates under a
 it('backs off on broker failure and republishes the same eventId after a post-send crash', async () => {
   await open();
   const em = orm.em.fork();
-  const relay = new OutboxRelay(orm.em, queues);
+  const relay = new OutboxRelay(orm.em, queues, metrics);
   const missing = vi
     .spyOn(queues, 'eventUrl')
     .mockResolvedValueOnce(`${await queues.eventUrl()}-missing`);
@@ -464,7 +480,7 @@ it('backs off on broker failure and republishes the same eventId after a post-se
   const [original] = await drainEvents();
   expect(original.eventId).toBe(retry.event_id);
 
-  const restarted = new OutboxRelay(orm.em, queues);
+  const restarted = new OutboxRelay(orm.em, queues, metrics);
   expect(await restarted.publishOnce()).toBe(true); // Publishes the other opening event, not the leased one.
   expect(await restarted.publishOnce()).toBe(false);
 
@@ -497,7 +513,9 @@ it('reports PostgreSQL and SQS readiness independently', async () => {
     status: 'down',
     message: 'SQS unavailable',
   });
-  expect(JSON.stringify(sqsFailure.body)).not.toContain('private endpoint detail');
+  expect(JSON.stringify(sqsFailure.body)).not.toContain(
+    'private endpoint detail',
+  );
 
   await pg!.stop();
   pg = undefined;

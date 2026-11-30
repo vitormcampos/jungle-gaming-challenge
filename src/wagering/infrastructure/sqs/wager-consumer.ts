@@ -8,7 +8,6 @@ import {
   Inject,
   Injectable,
   Logger,
-  Optional,
   type BeforeApplicationShutdown,
   type OnApplicationBootstrap,
 } from '@nestjs/common';
@@ -41,7 +40,7 @@ export class WagerConsumer
     @Inject(WagerQueues) private readonly queues: WagerQueues,
     @Inject(ProcessWagerTransaction)
     private readonly process: ProcessWagerTransaction,
-    @Optional() @Inject(WagerMetrics) private readonly metrics?: WagerMetrics,
+    @Inject(WagerMetrics) private readonly metrics: WagerMetrics,
   ) {}
 
   onApplicationBootstrap(): void {
@@ -60,7 +59,7 @@ export class WagerConsumer
       } catch (error) {
         if (this.stop.signal.aborted) return;
 
-        this.metrics?.recordRetry('sqs_consumer');
+        this.metrics.recordRetry('sqs_consumer');
         this.logger.warn('sqs_poll_failed', {
           event: 'sqs_poll_failed',
           errorType: error instanceof Error ? error.name : 'unknown',
@@ -141,7 +140,7 @@ export class WagerConsumer
         duplicate: !result || result.idempotentReplay,
       });
     } catch (error) {
-      this.metrics?.recordRetry('sqs_consumer');
+      this.metrics.recordRetry('sqs_consumer');
       const permanent =
         error instanceof WageringError ||
         (error instanceof DomainError &&
@@ -149,13 +148,13 @@ export class WagerConsumer
       this.logger.warn(
         attempt >= MAX_RECEIVES ? 'sqs_receive_limit' : 'sqs_command_retry',
         {
-        event:
-          attempt >= MAX_RECEIVES ? 'sqs_receive_limit' : 'sqs_command_retry',
-        ...context,
-        brokerMessageId: message.MessageId,
-        attempt,
-        permanent,
-        failureCode: permanent ? error.failureCode : undefined,
+          event:
+            attempt >= MAX_RECEIVES ? 'sqs_receive_limit' : 'sqs_command_retry',
+          ...context,
+          brokerMessageId: message.MessageId,
+          attempt,
+          permanent,
+          failureCode: permanent ? error.failureCode : undefined,
         },
       );
 

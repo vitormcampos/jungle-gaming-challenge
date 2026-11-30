@@ -12,7 +12,9 @@ import {
 import request from 'supertest';
 import { postgresConfig } from '../db/postgres.config.js';
 import { validateEnvironment } from '../src/config/environment.js';
-import { ProcessWagerTransaction } from '../src/wagering/application/process-wager-transaction.js';
+import { RecoverPendingReference } from '../src/wagering/application/recover-pending-reference.js';
+import { MikroWageringPersistence } from '../src/wagering/infrastructure/persistence/mikro-wagering-persistence.js';
+import { stubWagerMetrics } from './fixtures/wager-metrics.js';
 import { WagerRecord } from '../src/wagering/infrastructure/persistence/entities/wager-record.entity.js';
 import { PendingReferenceClaimRepository } from '../src/wagering/infrastructure/persistence/pending-reference-claim.repository.js';
 import { PendingReferenceRecoveryService } from '../src/wagering/tasks/pending-reference-recovery.service.js';
@@ -212,10 +214,17 @@ it('recovers an HTTP reversal after its referenced wager arrives', async () => {
     postgresConfig(container!.getConnectionUri()),
   );
   const em = workerOrm.em.fork();
-  const record = await em.findOneOrFail(WagerRecord, pending.body.transactionId);
+  const record = await em.findOneOrFail(
+    WagerRecord,
+    pending.body.transactionId,
+  );
+  const metrics = stubWagerMetrics();
   const worker = new PendingReferenceRecoveryService(
     new PendingReferenceClaimRepository(workerOrm.em),
-    new ProcessWagerTransaction(workerOrm.em),
+    new RecoverPendingReference(
+      new MikroWageringPersistence(workerOrm.em, metrics),
+      metrics,
+    ),
     new ConfigService(
       validateEnvironment({
         NODE_ENV: 'test',
@@ -223,6 +232,7 @@ it('recovers an HTTP reversal after its referenced wager arrives', async () => {
       }),
     ),
     new SchedulerRegistry(),
+    metrics,
   );
 
   const due = record.referenceNextAttemptAt!;

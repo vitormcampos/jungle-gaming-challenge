@@ -2,8 +2,9 @@ import { SchedulerRegistry } from '@nestjs/schedule';
 import { ConfigService } from '@nestjs/config';
 import type { AppEnvironment } from '../../config/environment.js';
 import { validateEnvironment } from '../../config/environment.js';
-import type { ProcessWagerTransaction } from '../application/process-wager-transaction.js';
-import type { PendingReferenceClaimRepository } from '../infrastructure/persistence/pending-reference-claim.repository.js';
+import type { RecoverPendingReference } from '../application/recover-pending-reference.js';
+import type { PendingReferenceClaims } from '../application/ports/pending-reference-claims.js';
+import { stubWagerMetrics } from '../../../test/fixtures/wager-metrics.js';
 import { PendingReferenceRecoveryService } from './pending-reference-recovery.service.js';
 
 describe('PendingReferenceRecoveryService scheduling', () => {
@@ -20,8 +21,8 @@ describe('PendingReferenceRecoveryService scheduling', () => {
     );
     const schedulerRegistry = new SchedulerRegistry();
     const service = new PendingReferenceRecoveryService(
-      {} as PendingReferenceClaimRepository,
-      {} as ProcessWagerTransaction,
+      { claimDue: vi.fn() } satisfies PendingReferenceClaims,
+      { execute: vi.fn() } as unknown as RecoverPendingReference,
       new ConfigService<AppEnvironment, true>(
         validateEnvironment({
           NODE_ENV: 'test',
@@ -29,6 +30,7 @@ describe('PendingReferenceRecoveryService scheduling', () => {
         }),
       ),
       schedulerRegistry,
+      stubWagerMetrics(),
     );
     vi.spyOn(service, 'processDue').mockImplementation(processDue);
 

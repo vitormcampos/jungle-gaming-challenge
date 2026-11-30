@@ -10,13 +10,11 @@ import {
   Post,
   Query,
   Res,
-  UseGuards,
 } from '@nestjs/common';
 import type { Response } from 'express';
 import { CreateWallet } from '../../application/create-wallet.js';
 import { ProcessWagerTransaction } from '../../application/process-wager-transaction.js';
 import { WageringQueries } from '../../application/wagering-queries.js';
-import { ProviderAuthGuard } from './provider-auth.guard.js';
 import {
   invalidInput,
   moneyInput,
@@ -46,7 +44,6 @@ function decodeCursor(value: unknown) {
 }
 
 @Controller()
-@UseGuards(ProviderAuthGuard)
 export class WageringController {
   constructor(
     @Inject(CreateWallet) private readonly create: CreateWallet,
@@ -120,7 +117,7 @@ export class WageringController {
   async submit(
     @Body() value: unknown,
     @Headers('idempotency-key') key: unknown,
-    @Res() response: Response,
+    @Res({ passthrough: true }) response: Response,
   ) {
     const correlationId = randomUUID();
     response.setHeader('X-Correlation-Id', correlationId);
@@ -130,15 +127,14 @@ export class WageringController {
       correlationId,
     });
 
-    response
-      .status(
-        result.status === 'PENDING_REFERENCE'
-          ? 202
-          : result.status === 'REJECTED'
-            ? 422
-            : 200,
-      )
-      .json(result);
+    response.status(
+      result.status === 'PENDING_REFERENCE'
+        ? 202
+        : result.status === 'REJECTED'
+          ? 422
+          : 200,
+    );
+    return result;
   }
 
   @Get('wagering/transactions/:transactionId')

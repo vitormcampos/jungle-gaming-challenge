@@ -8,7 +8,6 @@
   "type": "module",
   "scripts": {
     "build": "nest build",
-    "deploy": "nest deploy",
     "format": "prettier --write \"db/**/*.ts\" \"src/**/*.ts\" \"test/**/*.ts\"",
     "start": "nest start --exec bun",
     "start:dev": "nest start --watch --exec bun",
@@ -43,7 +42,6 @@
   "devDependencies": {
     "@mikro-orm/cli": "7.2.13",
     "@nestjs/cli": "^12.0.0",
-    "@nestjs/mau": "^0.2.6",
     "@nestjs/schematics": "^12.0.0",
     "@nestjs/testing": "^12.0.1",
     "@testcontainers/postgresql": "^12.2.2",

@@ -7,6 +7,11 @@ import {
 } from '@testcontainers/postgresql';
 import { CreateWallet } from '../src/wagering/application/create-wallet.js';
 import { ProcessWagerTransaction } from '../src/wagering/application/process-wager-transaction.js';
+import { RecoverPendingReference } from '../src/wagering/application/recover-pending-reference.js';
+import { MikroWageringPersistence } from '../src/wagering/infrastructure/persistence/mikro-wagering-persistence.js';
+import { stubWagerMetrics } from './fixtures/wager-metrics.js';
+
+const metrics = stubWagerMetrics();
 import type { ProcessWagerCommand } from '../src/wagering/application/wagering.types.js';
 import { LedgerRecord } from '../src/wagering/infrastructure/persistence/entities/ledger-record.entity.js';
 import { OutboxRecord } from '../src/wagering/infrastructure/persistence/entities/outbox-record.entity.js';
@@ -45,16 +50,25 @@ const createWallet = (
   amount: string,
   playerId = crypto.randomUUID().toString(),
 ) =>
-  new CreateWallet(instances[0].em).execute({
+  new CreateWallet(
+    new MikroWageringPersistence(instances[0].em, metrics),
+    metrics,
+  ).execute({
     playerId,
     openingBalance: money(amount),
   });
 const processWager = (command: ProcessWagerCommand, instance = 0) =>
-  new ProcessWagerTransaction(instances[instance].em).execute(command);
+  new ProcessWagerTransaction(
+    new MikroWageringPersistence(instances[instance].em, metrics),
+    metrics,
+  ).execute(command);
 const referenceWorker = (instance = 0) =>
   new PendingReferenceRecoveryService(
     new PendingReferenceClaimRepository(instances[instance].em),
-    new ProcessWagerTransaction(instances[instance].em),
+    new RecoverPendingReference(
+      new MikroWageringPersistence(instances[instance].em, metrics),
+      metrics,
+    ),
     new ConfigService(
       validateEnvironment({
         NODE_ENV: 'test',
@@ -62,6 +76,7 @@ const referenceWorker = (instance = 0) =>
       }),
     ),
     new SchedulerRegistry(),
+    metrics,
   );
 async function isolateOtherPendingReferences(
   em: ReturnType<(typeof instances)[number]['em']['fork']>,
@@ -216,7 +231,10 @@ it('maps conflicting wallet creation across independent connections', async () =
   const playerId = crypto.randomUUID();
   const results = await Promise.allSettled(
     instances.map(({ em }) =>
-      new CreateWallet(em).execute({
+      new CreateWallet(
+        new MikroWageringPersistence(em, metrics),
+        metrics,
+      ).execute({
         playerId,
         openingBalance: money('10.00'),
       }),
@@ -569,7 +587,10 @@ it('rejects incompatible late references and rollbacks that would overdraw', asy
   });
   await processWager(foreignBet);
   const ownerEm = instances[0].em.fork();
-  const ownerRow = await ownerEm.findOneOrFail(WagerRecord, waiting.transactionId);
+  const ownerRow = await ownerEm.findOneOrFail(
+    WagerRecord,
+    waiting.transactionId,
+  );
   await isolateOtherPendingReferences(
     ownerEm,
     waiting.transactionId,
@@ -623,8 +644,7 @@ it('rejects incompatible late references and rollbacks that would overdraw', asy
 
 it('does not consume a reference attempt when its transaction rolls back', async () => {
   const wallet = await createWallet('100.00');
-  const referenceExternalTransactionId =
-    'retryable-bet-' + crypto.randomUUID();
+  const referenceExternalTransactionId = 'retryable-bet-' + crypto.randomUUID();
   const refund = command(wallet, {
     kind: 'REFUND',
     referenceExternalTransactionId,
@@ -817,7 +837,10 @@ it('rolls back the wager, balance, key and ledger when outbox insert fails', asy
     FOR EACH ROW EXECUTE FUNCTION fail_test_outbox()`);
 
   try {
-    await expect(processWager(bet)).rejects.toThrow('test outbox failure');
+    await expect(processWager(bet)).rejects.toMatchObject({
+      name: 'PersistenceError',
+      transient: false,
+    });
     expect(await em.count(WagerRecord, { walletId: wallet.walletId })).toBe(1);
     expect(
       await em.count(WagerKey, {

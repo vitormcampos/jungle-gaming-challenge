@@ -4,7 +4,6 @@ import {
   Inject,
   Injectable,
   Logger,
-  Optional,
   type BeforeApplicationShutdown,
   type OnApplicationBootstrap,
 } from '@nestjs/common';
@@ -25,7 +24,7 @@ export class OutboxRelay
   constructor(
     @Inject(EntityManager) private readonly em: EntityManager,
     @Inject(WagerQueues) private readonly queues: WagerQueues,
-    @Optional() @Inject(WagerMetrics) private readonly metrics?: WagerMetrics,
+    @Inject(WagerMetrics) private readonly metrics: WagerMetrics,
   ) {}
 
   onApplicationBootstrap(): void {
@@ -42,7 +41,7 @@ export class OutboxRelay
       try {
         if (await this.publishOnce()) continue;
       } catch (error) {
-        this.metrics?.recordRetry('outbox_relay');
+        this.metrics.recordRetry('outbox_relay');
         this.logger.error('outbox_relay_failed', {
           event: 'outbox_relay_failed',
           errorType: error instanceof Error ? error.name : 'unknown',
@@ -115,9 +114,9 @@ export class OutboxRelay
         }),
         { abortSignal: AbortSignal.timeout(5000) },
       );
-      this.metrics?.observeOutboxPublishLag(Number(row.lag_ms) / 1_000);
+      this.metrics.observeOutboxPublishLag(Number(row.lag_ms) / 1_000);
     } catch (error) {
-      this.metrics?.recordRetry('outbox_relay');
+      this.metrics.recordRetry('outbox_relay');
       const backoff = Math.min(900, 2 ** Math.min(row.attempts - 1, 10));
       this.logger.warn('outbox_publish_retry', {
         event: 'outbox_publish_retry',
