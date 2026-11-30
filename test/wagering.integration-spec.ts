@@ -1,4 +1,6 @@
 import { MikroORM } from '@mikro-orm/postgresql';
+import { ConfigService } from '@nestjs/config';
+import { SchedulerRegistry } from '@nestjs/schedule';
 import {
   PostgreSqlContainer,
   type StartedPostgreSqlContainer,
@@ -11,7 +13,10 @@ import { OutboxRecord } from '../src/wagering/infrastructure/persistence/entitie
 import { WagerKey } from '../src/wagering/infrastructure/persistence/entities/wager-key.entity.js';
 import { WagerRecord } from '../src/wagering/infrastructure/persistence/entities/wager-record.entity.js';
 import { WalletRecord } from '../src/wagering/infrastructure/persistence/entities/wallet-record.entity.js';
+import { PendingReferenceClaimRepository } from '../src/wagering/infrastructure/persistence/pending-reference-claim.repository.js';
 import { postgresConfig } from '../db/postgres.config.js';
+import { validateEnvironment } from '../src/config/environment.js';
+import { PendingReferenceRecoveryService } from '../src/wagering/tasks/pending-reference-recovery.service.js';
 
 const connect = (url: string) => MikroORM.init(postgresConfig(url));
 
@@ -46,6 +51,35 @@ const createWallet = (
   });
 const processWager = (command: ProcessWagerCommand, instance = 0) =>
   new ProcessWagerTransaction(instances[instance].em).execute(command);
+const referenceWorker = (instance = 0) =>
+  new PendingReferenceRecoveryService(
+    new PendingReferenceClaimRepository(instances[instance].em),
+    new ProcessWagerTransaction(instances[instance].em),
+    new ConfigService(
+      validateEnvironment({
+        NODE_ENV: 'test',
+        DATABASE_URL: container!.getConnectionUri(),
+      }),
+    ),
+    new SchedulerRegistry(),
+  );
+async function isolateOtherPendingReferences(
+  em: ReturnType<(typeof instances)[number]['em']['fork']>,
+  exceptId: string,
+  now: Date,
+) {
+  await em.execute(
+    `UPDATE wager_transactions
+     SET reference_next_attempt_at = ?, reference_expires_at = ?,
+       reference_lease_token = NULL, reference_lease_until = NULL
+     WHERE status = 'PENDING_REFERENCE' AND id <> ?`,
+    [
+      new Date(now.getTime() + 48 * 60 * 60 * 1_000),
+      new Date(now.getTime() + 72 * 60 * 60 * 1_000),
+      exceptId,
+    ],
+  );
+}
 
 function command(
   wallet: { walletId: string; playerId: string },
@@ -387,6 +421,258 @@ it('records pending references and applies valid reversals once per kind', async
     ),
   ).resolves.toMatchObject({ status: 'PROCESSED' });
   await reconciled(wallet.walletId, '80.00', 4, 4n);
+});
+
+it('recovers an out-of-order refund exactly once across competing workers', async () => {
+  const wallet = await createWallet('100.00');
+  const referenceExternalTransactionId = 'late-bet-' + crypto.randomUUID();
+  const refund = command(wallet, {
+    kind: 'REFUND',
+    externalTransactionId: 'late-refund-' + crypto.randomUUID(),
+    referenceExternalTransactionId,
+    money: money('20.00'),
+  });
+  const pending = await processWager(refund);
+  const bet = command(wallet, {
+    externalTransactionId: referenceExternalTransactionId,
+    money: money('20.00'),
+  });
+  const processedBet = await processWager(bet);
+
+  const em = instances[0].em.fork();
+  const pendingRow = await em.findOneOrFail(WagerRecord, pending.transactionId);
+  const due = pendingRow.referenceNextAttemptAt!;
+  await isolateOtherPendingReferences(em, pending.transactionId, due);
+  const claimed = await Promise.all([
+    referenceWorker(0).processDue(due),
+    referenceWorker(1).processDue(due),
+    referenceWorker(2).processDue(due),
+  ]);
+  expect(claimed.reduce((total, count) => total + count, 0)).toBe(1);
+
+  em.clear();
+  const recovered = await em.findOneOrFail(WagerRecord, pending.transactionId);
+  expect(recovered).toMatchObject({
+    status: 'PROCESSED',
+    referenceTransactionId: processedBet.transactionId,
+    referenceAttempts: 1,
+    referenceNextAttemptAt: null,
+    referenceLeaseToken: null,
+    referenceLeaseUntil: null,
+    responseSnapshot: expect.objectContaining({ status: 'PENDING_REFERENCE' }),
+  });
+  expect(
+    await em.count(OutboxRecord, {
+      aggregateId: pending.transactionId,
+      eventType: 'WagerTransactionProcessed',
+    }),
+  ).toBe(1);
+  await reconciled(wallet.walletId, '100.00', 3, 3n);
+  await expect(processWager(refund)).resolves.toMatchObject({
+    status: 'PENDING_REFERENCE',
+    idempotentReplay: true,
+  });
+});
+
+it('backs off missing references and emits one rejection when attempts are exhausted', async () => {
+  const wallet = await createWallet('100.00');
+  const missing = command(wallet, {
+    kind: 'ROLLBACK',
+    referenceExternalTransactionId: 'never-arrives-' + crypto.randomUUID(),
+  });
+  const pending = await processWager(missing);
+  const em = instances[0].em.fork();
+  let row = await em.findOneOrFail(WagerRecord, pending.transactionId);
+  let due = row.referenceNextAttemptAt!;
+  await isolateOtherPendingReferences(em, pending.transactionId, due);
+
+  for (let attempt = 1; attempt <= 20; attempt++) {
+    expect(await referenceWorker(attempt % 3).processDue(due)).toBe(1);
+    em.clear();
+    row = await em.findOneOrFail(WagerRecord, pending.transactionId);
+    expect(row.referenceAttempts).toBe(attempt);
+    if (attempt < 20) {
+      expect(row.status).toBe('PENDING_REFERENCE');
+      expect(row.referenceNextAttemptAt!.getTime()).toBeGreaterThan(
+        due.getTime(),
+      );
+      due = row.referenceNextAttemptAt!;
+    }
+  }
+
+  expect(row).toMatchObject({
+    status: 'REJECTED',
+    failureCode: 'REFERENCE_NOT_FOUND',
+    referenceNextAttemptAt: null,
+    referenceLeaseToken: null,
+    referenceLeaseUntil: null,
+  });
+  expect(
+    await em.count(OutboxRecord, {
+      aggregateId: pending.transactionId,
+      eventType: 'WagerTransactionRejected',
+    }),
+  ).toBe(1);
+  await reconciled(wallet.walletId, '100.00', 1, 1n);
+
+  const ttlWallet = await createWallet('0.00');
+  const expiring = command(ttlWallet, {
+    kind: 'REFUND',
+    referenceExternalTransactionId: 'expired-' + crypto.randomUUID(),
+  });
+  const expiringResult = await processWager(expiring);
+  const ttlEm = instances[0].em.fork();
+  const expiringRow = await ttlEm.findOneOrFail(
+    WagerRecord,
+    expiringResult.transactionId,
+  );
+  const expiresAt = expiringRow.referenceNextAttemptAt!;
+  await isolateOtherPendingReferences(
+    ttlEm,
+    expiringResult.transactionId,
+    expiresAt,
+  );
+  await ttlEm.execute(
+    'UPDATE wager_transactions SET reference_expires_at = ?, reference_next_attempt_at = ? WHERE id = ?',
+    [
+      new Date(expiresAt.getTime() - 1),
+      new Date(expiresAt.getTime() + 48 * 60 * 60 * 1_000),
+      expiringResult.transactionId,
+    ],
+  );
+  await referenceWorker().processDue(expiresAt);
+  const expired = await instances[0].em
+    .fork()
+    .findOneOrFail(WagerRecord, expiringResult.transactionId);
+  expect(expired).toMatchObject({
+    status: 'REJECTED',
+    failureCode: 'REFERENCE_NOT_FOUND',
+    referenceAttempts: 1,
+  });
+  await reconciled(ttlWallet.walletId, '0.00', 0, 1n);
+});
+
+it('rejects incompatible late references and rollbacks that would overdraw', async () => {
+  const [owner, other] = await Promise.all([
+    createWallet('100.00'),
+    createWallet('100.00'),
+  ]);
+  const incompatible = command(owner, {
+    kind: 'REFUND',
+    referenceExternalTransactionId: 'foreign-bet',
+    money: money('20.00'),
+  });
+  const waiting = await processWager(incompatible);
+  const foreignBet = command(other, {
+    externalTransactionId: 'foreign-bet',
+    money: money('20.00'),
+  });
+  await processWager(foreignBet);
+  const ownerEm = instances[0].em.fork();
+  const ownerRow = await ownerEm.findOneOrFail(WagerRecord, waiting.transactionId);
+  await isolateOtherPendingReferences(
+    ownerEm,
+    waiting.transactionId,
+    ownerRow.referenceNextAttemptAt!,
+  );
+  await referenceWorker().processDue(ownerRow.referenceNextAttemptAt!);
+  await expect(
+    instances[0].em.fork().findOneOrFail(WagerRecord, waiting.transactionId),
+  ).resolves.toMatchObject({
+    status: 'REJECTED',
+    failureCode: 'WALLET_PLAYER_MISMATCH',
+  });
+  await reconciled(owner.walletId, '100.00', 1, 1n);
+
+  const wallet = await createWallet('20.00');
+  const winId = 'late-win-' + crypto.randomUUID();
+  const rollback = command(wallet, {
+    kind: 'ROLLBACK',
+    referenceExternalTransactionId: winId,
+    money: money('20.00'),
+  });
+  const pendingRollback = await processWager(rollback);
+  const win = command(wallet, {
+    kind: 'WIN',
+    externalTransactionId: winId,
+    money: money('20.00'),
+  });
+  await processWager(win);
+  await processWager(command(wallet, { money: money('30.00') }));
+
+  const rollbackEm = instances[0].em.fork();
+  const rollbackRow = await rollbackEm.findOneOrFail(
+    WagerRecord,
+    pendingRollback.transactionId,
+  );
+  await isolateOtherPendingReferences(
+    rollbackEm,
+    pendingRollback.transactionId,
+    rollbackRow.referenceNextAttemptAt!,
+  );
+  await referenceWorker().processDue(rollbackRow.referenceNextAttemptAt!);
+  const rejected = await instances[0].em
+    .fork()
+    .findOneOrFail(WagerRecord, pendingRollback.transactionId);
+  expect(rejected).toMatchObject({
+    status: 'REJECTED',
+    failureCode: 'REVERSAL_WOULD_OVERDRAW',
+  });
+  await reconciled(wallet.walletId, '10.00', 3, 3n);
+});
+
+it('does not consume a reference attempt when its transaction rolls back', async () => {
+  const wallet = await createWallet('100.00');
+  const referenceExternalTransactionId =
+    'retryable-bet-' + crypto.randomUUID();
+  const refund = command(wallet, {
+    kind: 'REFUND',
+    referenceExternalTransactionId,
+    money: money('20.00'),
+  });
+  const pending = await processWager(refund);
+  const bet = command(wallet, {
+    externalTransactionId: referenceExternalTransactionId,
+    money: money('20.00'),
+  });
+  await processWager(bet);
+
+  const em = instances[0].em.fork();
+  const row = await em.findOneOrFail(WagerRecord, pending.transactionId);
+  const due = row.referenceNextAttemptAt!;
+  await isolateOtherPendingReferences(em, pending.transactionId, due);
+  await em.execute(`CREATE FUNCTION fail_reference_outbox() RETURNS trigger LANGUAGE plpgsql AS $$
+    BEGIN RAISE EXCEPTION 'temporary reference outbox failure'; END $$`);
+  await em.execute(`CREATE TRIGGER fail_reference_outbox BEFORE INSERT ON outbox_messages
+    FOR EACH STATEMENT EXECUTE FUNCTION fail_reference_outbox()`);
+
+  try {
+    await expect(referenceWorker().processDue(due)).resolves.toBe(1);
+  } finally {
+    await em.execute('DROP TRIGGER fail_reference_outbox ON outbox_messages');
+    await em.execute('DROP FUNCTION fail_reference_outbox()');
+  }
+
+  em.clear();
+  let unchanged = await em.findOneOrFail(WagerRecord, pending.transactionId);
+  expect(unchanged).toMatchObject({
+    status: 'PENDING_REFERENCE',
+    referenceAttempts: 0,
+  });
+  await reconciled(wallet.walletId, '80.00', 2, 2n);
+
+  await em.execute(
+    'UPDATE wager_transactions SET reference_lease_until = ? WHERE id = ?',
+    [new Date(due.getTime() - 1), pending.transactionId],
+  );
+  await referenceWorker().processDue(due);
+  em.clear();
+  unchanged = await em.findOneOrFail(WagerRecord, pending.transactionId);
+  expect(unchanged).toMatchObject({
+    status: 'PROCESSED',
+    referenceAttempts: 1,
+  });
+  await reconciled(wallet.walletId, '100.00', 3, 3n);
 });
 
 it('does not let an unrelated wallet reserve a reversal of the right wallet', async () => {

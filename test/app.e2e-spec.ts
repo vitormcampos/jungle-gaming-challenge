@@ -5,6 +5,7 @@ import { App } from 'supertest/types.js';
 import { AppModule } from './../src/app.module.js';
 import { OutboxRelay } from '../src/wagering/infrastructure/sqs/outbox-relay.js';
 import { WagerConsumer } from '../src/wagering/infrastructure/sqs/wager-consumer.js';
+import { PendingReferenceRecoveryService } from '../src/wagering/tasks/pending-reference-recovery.service.js';
 
 describe('Application wiring (e2e)', () => {
   let app: INestApplication<App>;
@@ -16,6 +17,8 @@ describe('Application wiring (e2e)', () => {
       .overrideProvider(OutboxRelay)
       .useValue({})
       .overrideProvider(WagerConsumer)
+      .useValue({})
+      .overrideProvider(PendingReferenceRecoveryService)
       .useValue({})
       .compile();
 

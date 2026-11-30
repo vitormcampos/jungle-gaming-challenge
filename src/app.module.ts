@@ -1,5 +1,6 @@
 import { Module } from '@nestjs/common';
 import { ConfigModule, ConfigService } from '@nestjs/config';
+import { ScheduleModule } from '@nestjs/schedule';
 import { MikroOrmModule } from '@mikro-orm/nestjs';
 import { PostgreSqlDriver } from '@mikro-orm/postgresql';
 import { postgresConfig } from '../db/postgres.config.js';
@@ -12,6 +13,7 @@ import { WageringModule } from './wagering/wagering.module.js';
       isGlobal: true,
       validate: validateEnvironment,
     }),
+    ScheduleModule.forRoot(),
     MikroOrmModule.forRootAsync({
       driver: PostgreSqlDriver,
       inject: [ConfigService],

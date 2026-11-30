@@ -13,6 +13,8 @@ describe('validateEnvironment', () => {
       wageringQueueName: 'wager-transactions.fifo',
       wageringDlqName: 'wager-transactions-dlq.fifo',
       integrationEventsQueueName: 'wager-events',
+      referenceWorkerIntervalMs: 1_000,
+      referenceWorkerBatchSize: 10,
     });
   });
 
@@ -26,6 +28,8 @@ describe('validateEnvironment', () => {
         AWS_ENDPOINT_URL: 'http://localhost:4566',
         AWS_ACCESS_KEY_ID: 'test',
         AWS_SECRET_ACCESS_KEY: 'test-secret',
+        REFERENCE_WORKER_INTERVAL_MS: '2500',
+        REFERENCE_WORKER_BATCH_SIZE: '25',
       }),
     ).toMatchObject({
       nodeEnvironment: 'test',
@@ -35,6 +39,8 @@ describe('validateEnvironment', () => {
       awsEndpointUrl: 'http://localhost:4566',
       awsAccessKeyId: 'test',
       awsSecretAccessKey: 'test-secret',
+      referenceWorkerIntervalMs: 2_500,
+      referenceWorkerBatchSize: 25,
     });
   });
 
@@ -86,6 +92,10 @@ describe('validateEnvironment', () => {
     { WAGER_TRANSACTIONS_QUEUE_NAME: `${'q'.repeat(76)}.fifo` },
     { WAGER_EVENTS_QUEUE_NAME: 'wager-events.fifo' },
     { WAGER_EVENTS_QUEUE_NAME: 's'.repeat(81) },
+    { REFERENCE_WORKER_INTERVAL_MS: '99' },
+    { REFERENCE_WORKER_INTERVAL_MS: '60001' },
+    { REFERENCE_WORKER_BATCH_SIZE: '0' },
+    { REFERENCE_WORKER_BATCH_SIZE: '101' },
   ])('rejects invalid settings %#', (invalidSettings) => {
     expect(() => validateEnvironment(invalidSettings)).toThrow(
       'Invalid environment configuration:',

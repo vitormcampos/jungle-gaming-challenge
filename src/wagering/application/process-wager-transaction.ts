@@ -8,6 +8,7 @@ import { Inject, Injectable } from '@nestjs/common';
 import { postgresTransaction } from '../../../db/postgres-transaction.js';
 import {
   CurrencyMismatchError,
+  InvalidTransactionStateError,
   WagerRuleError,
 } from '../domain/domain-error.js';
 import { WagerTransaction } from '../domain/entities/wager-transaction.entity.js';
@@ -32,10 +33,17 @@ import {
 import { wagerPayloadHash } from './wager-payload-hash.js';
 import { WageringError } from './wagering-error.js';
 import type {
+  CommandContext,
   ProcessWagerCommand,
   WagerResult,
   WagerSnapshot,
 } from './wagering.types.js';
+import {
+  nextReferenceAttemptAt,
+  REFERENCE_INITIAL_DELAY_MS,
+  REFERENCE_MAX_ATTEMPTS,
+  REFERENCE_TTL_MS,
+} from './reference-recovery-policy.js';
 
 const COLLISION_CONSTRAINTS = [
   'wager_idempotency_keys_pkey',
@@ -44,7 +52,6 @@ const COLLISION_CONSTRAINTS = [
 ];
 const CONSUMER_NAME = 'wager-transactions-v1';
 const UUID = /^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/i;
-const REFERENCE_TTL_MS = 24 * 60 * 60 * 1000;
 
 type WagerRow = InferEntity<typeof WagerRecord>;
 
@@ -204,7 +211,7 @@ export class ProcessWagerTransaction {
           payloadHash,
           responseSnapshot: snapshot,
           referenceNextAttemptAt: pending
-            ? new Date(now.getTime() + 1_000)
+            ? new Date(now.getTime() + REFERENCE_INITIAL_DELAY_MS)
             : null,
           referenceExpiresAt: pending
             ? new Date(now.getTime() + REFERENCE_TTL_MS)
@@ -220,6 +227,264 @@ export class ProcessWagerTransaction {
       },
       COLLISION_CONSTRAINTS,
     );
+  }
+
+  async processPendingReference(
+    transactionId: string,
+    leaseToken: string,
+    now = new Date(),
+  ): Promise<'SKIPPED' | 'PENDING_REFERENCE' | 'PROCESSED' | 'REJECTED'> {
+    return postgresTransaction(
+      this.em,
+      async (em) => {
+        const row = await em.findOne(
+          WagerRecord,
+          {
+            id: transactionId,
+            status: 'PENDING_REFERENCE',
+            referenceLeaseToken: leaseToken,
+            referenceLeaseUntil: { $gt: now },
+          },
+          { lockMode: LockMode.PESSIMISTIC_WRITE },
+        );
+        if (!row) return 'SKIPPED';
+        if (
+          !row.providerId ||
+          !row.referenceExternalTransactionId ||
+          !row.referenceExpiresAt
+        ) {
+          throw new Error('Pending wager is missing reference recovery data');
+        }
+
+        const wager = restoreWager(row);
+        const walletRow = await em.findOne(WalletRecord, row.walletId, {
+          lockMode: LockMode.PESSIMISTIC_WRITE,
+        });
+        if (!walletRow) throw new WageringError('WALLET_NOT_FOUND');
+
+        const wallet = Wallet.rehydrate({
+          ...walletRow,
+          balance: Money.from({
+            amount: walletRow.balance,
+            currency: walletRow.currency,
+          }),
+        });
+        const attempts = row.referenceAttempts + 1;
+
+        if (
+          now.getTime() >= row.referenceExpiresAt.getTime() ||
+          row.referenceAttempts >= REFERENCE_MAX_ATTEMPTS
+        ) {
+          wager.markRejected('REFERENCE_NOT_FOUND');
+          return this.finishPendingReference(
+            em,
+            row,
+            wager,
+            wallet,
+            leaseToken,
+            attempts,
+            now,
+          );
+        }
+
+        const referenceRow = await em.findOne(WagerRecord, {
+          providerId: row.providerId,
+          externalTransactionId: row.referenceExternalTransactionId,
+        });
+        if (!referenceRow) {
+          return this.deferPendingReference(
+            em,
+            row,
+            wager,
+            wallet,
+            leaseToken,
+            attempts,
+            now,
+          );
+        }
+
+        const reference = restoreWager(referenceRow);
+        try {
+          wager.validateReferenceTarget(reference);
+          if (!reference.isTerminal()) {
+            return this.deferPendingReference(
+              em,
+              row,
+              wager,
+              wallet,
+              leaseToken,
+              attempts,
+              now,
+              reference.id,
+            );
+          }
+          if (reference.status !== 'PROCESSED') {
+            throw new WagerRuleError(
+              'INVALID_REFERENCE',
+              'Reference transaction was not processed',
+            );
+          }
+
+          const relatedRows = await em.find(WagerRecord, {
+            id: { $ne: row.id },
+            providerId: row.providerId,
+            walletId: row.walletId,
+            referenceExternalTransactionId: row.referenceExternalTransactionId,
+            kind: row.kind,
+            status: { $in: ['PENDING', 'PENDING_REFERENCE', 'PROCESSED'] },
+          });
+          const entry = wallet.apply(wager, {
+            ledgerEntryId: randomUUID(),
+            referencedTransaction: reference,
+            relatedTransactions: relatedRows.map(restoreWager),
+          });
+          return this.finishPendingReference(
+            em,
+            row,
+            wager,
+            wallet,
+            leaseToken,
+            attempts,
+            now,
+            entry,
+            reference.id,
+          );
+        } catch (error) {
+          if (
+            !(error instanceof WagerRuleError) &&
+            !(error instanceof CurrencyMismatchError)
+          ) {
+            throw error;
+          }
+
+          wager.markRejected(
+            error instanceof CurrencyMismatchError
+              ? 'CURRENCY_MISMATCH'
+              : error.failureCode,
+          );
+          return this.finishPendingReference(
+            em,
+            row,
+            wager,
+            wallet,
+            leaseToken,
+            attempts,
+            now,
+            undefined,
+            reference.id,
+          );
+        }
+      },
+      COLLISION_CONSTRAINTS,
+    );
+  }
+
+  private async deferPendingReference(
+    em: EntityManager,
+    row: WagerRow,
+    wager: WagerTransaction,
+    wallet: Wallet,
+    leaseToken: string,
+    attempts: number,
+    now: Date,
+    referenceId?: string,
+  ): Promise<'PENDING_REFERENCE' | 'REJECTED' | 'PROCESSED'> {
+    if (attempts >= REFERENCE_MAX_ATTEMPTS) {
+      wager.markRejected('REFERENCE_NOT_FOUND');
+      return this.finishPendingReference(
+        em,
+        row,
+        wager,
+        wallet,
+        leaseToken,
+        attempts,
+        now,
+        undefined,
+        referenceId,
+      );
+    }
+
+    const updated = await em.nativeUpdate(
+      WagerRecord,
+      {
+        id: row.id,
+        status: 'PENDING_REFERENCE',
+        referenceLeaseToken: leaseToken,
+      },
+      {
+        referenceAttempts: attempts,
+        referenceNextAttemptAt: nextReferenceAttemptAt(now, attempts),
+        referenceTransactionId: referenceId ?? row.referenceTransactionId,
+        referenceLeaseToken: null,
+        referenceLeaseUntil: null,
+        updatedAt: now,
+      },
+    );
+    if (updated !== 1) throw new Error('Pending reference lease was lost');
+    return 'PENDING_REFERENCE';
+  }
+
+  private async finishPendingReference(
+    em: EntityManager,
+    row: WagerRow,
+    wager: WagerTransaction,
+    wallet: Wallet,
+    leaseToken: string,
+    attempts: number,
+    now: Date,
+    entry?: WalletLedgerEntry,
+    referenceId?: string,
+  ): Promise<'PROCESSED' | 'REJECTED'> {
+    if (entry) {
+      const updated = await em.nativeUpdate(
+        WalletRecord,
+        {
+          id: row.walletId,
+          version: wallet.version - 1n,
+          balance: entry.balanceBefore.toString(),
+        },
+        {
+          balance: wallet.balance.toString(),
+          version: wallet.version,
+          updatedAt: now,
+        },
+      );
+      if (updated !== 1) throw new Error('Locked wallet changed unexpectedly');
+    }
+
+    const updated = await em.nativeUpdate(
+      WagerRecord,
+      {
+        id: row.id,
+        status: 'PENDING_REFERENCE',
+        referenceLeaseToken: leaseToken,
+      },
+      {
+        status: wager.status,
+        failureCode: wager.failureCode ?? null,
+        referenceTransactionId: referenceId ?? row.referenceTransactionId,
+        referenceAttempts: attempts,
+        referenceNextAttemptAt: null,
+        referenceLeaseToken: null,
+        referenceLeaseUntil: null,
+        updatedAt: now,
+      },
+    );
+    if (updated !== 1) throw new Error('Pending reference lease was lost');
+
+    if (wager.status !== 'PROCESSED' && wager.status !== 'REJECTED') {
+      throw new InvalidTransactionStateError();
+    }
+    if (entry) recordLedger(em, entry, now);
+    this.recordEvents(
+      em,
+      { correlationId: wager.id },
+      wager,
+      wallet,
+      now,
+      entry,
+    );
+    return wager.status;
   }
 
   private async findReplay(
@@ -291,7 +556,7 @@ export class ProcessWagerTransaction {
 
   private recordEvents(
     em: EntityManager,
-    input: ProcessWagerCommand,
+    input: CommandContext,
     wager: WagerTransaction,
     wallet: Wallet,
     now: Date,

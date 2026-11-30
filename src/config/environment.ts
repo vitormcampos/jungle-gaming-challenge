@@ -11,6 +11,8 @@ export interface AppEnvironment {
   wageringQueueName: string;
   wageringDlqName: string;
   integrationEventsQueueName: string;
+  referenceWorkerIntervalMs: number;
+  referenceWorkerBatchSize: number;
 }
 
 type EnvironmentSource = Readonly<Record<string, string | undefined>>;
@@ -55,6 +57,23 @@ function readQueueName(
   }
 
   return name;
+}
+
+function readBoundedInteger(
+  source: EnvironmentSource,
+  key: string,
+  defaultValue: number,
+  minimum: number,
+  maximum: number,
+): number {
+  const raw = readString(source, key) ?? String(defaultValue);
+  if (!/^\d+$/.test(raw)) return invalid(`${key} must be an integer`);
+
+  const value = Number(raw);
+  if (!Number.isSafeInteger(value) || value < minimum || value > maximum) {
+    return invalid(`${key} must be between ${minimum} and ${maximum}`);
+  }
+  return value;
 }
 
 function validateDatabaseUrl(value: string): string {
@@ -160,6 +179,20 @@ export function validateEnvironment(source: EnvironmentSource): AppEnvironment {
       'WAGER_EVENTS_QUEUE_NAME',
       'wager-events',
       false,
+    ),
+    referenceWorkerIntervalMs: readBoundedInteger(
+      source,
+      'REFERENCE_WORKER_INTERVAL_MS',
+      1_000,
+      100,
+      60_000,
+    ),
+    referenceWorkerBatchSize: readBoundedInteger(
+      source,
+      'REFERENCE_WORKER_BATCH_SIZE',
+      10,
+      1,
+      100,
     ),
   };
 }

@@ -1,6 +1,8 @@
 import { randomUUID } from 'node:crypto';
 import { MikroOrmModule } from '@mikro-orm/nestjs';
 import { MikroORM } from '@mikro-orm/postgresql';
+import { ConfigService } from '@nestjs/config';
+import { ScheduleModule, SchedulerRegistry } from '@nestjs/schedule';
 import { Test } from '@nestjs/testing';
 import type { INestApplication } from '@nestjs/common';
 import {
@@ -9,6 +11,11 @@ import {
 } from '@testcontainers/postgresql';
 import request from 'supertest';
 import { postgresConfig } from '../db/postgres.config.js';
+import { validateEnvironment } from '../src/config/environment.js';
+import { ProcessWagerTransaction } from '../src/wagering/application/process-wager-transaction.js';
+import { WagerRecord } from '../src/wagering/infrastructure/persistence/entities/wager-record.entity.js';
+import { PendingReferenceClaimRepository } from '../src/wagering/infrastructure/persistence/pending-reference-claim.repository.js';
+import { PendingReferenceRecoveryService } from '../src/wagering/tasks/pending-reference-recovery.service.js';
 import { OutboxRelay } from '../src/wagering/infrastructure/sqs/outbox-relay.js';
 import { WagerConsumer } from '../src/wagering/infrastructure/sqs/wager-consumer.js';
 import { WagerQueues } from '../src/wagering/infrastructure/sqs/wager-queues.js';
@@ -27,12 +34,15 @@ beforeAll(async () => {
   const module = await Test.createTestingModule({
     imports: [
       MikroOrmModule.forRoot(postgresConfig(databaseUrl)),
+      ScheduleModule.forRoot(),
       WageringModule,
     ],
   })
     .overrideProvider(WagerQueues)
     .useValue({})
     .overrideProvider(WagerConsumer)
+    .useValue({})
+    .overrideProvider(PendingReferenceRecoveryService)
     .useValue({})
     .overrideProvider(OutboxRelay)
     .useValue({})
@@ -156,6 +166,97 @@ it('validates and exposes a reconciled, paginated financial flow', async () => {
     difference: money('0.00'),
     consistent: true,
     entryCount: '2',
+  });
+});
+
+it('recovers an HTTP reversal after its referenced wager arrives', async () => {
+  const http = request(app!.getHttpServer());
+  const playerId = randomUUID();
+  const opened = await http
+    .post('/wallets')
+    .send({ playerId, openingBalance: money('100.00') })
+    .expect(201);
+  const walletId: string = opened.body.walletId;
+  const referenceExternalTransactionId = 'late-bet-' + randomUUID();
+  const refund = {
+    playerId,
+    walletId,
+    providerId: 'provider',
+    gameId: 'game',
+    roundId: 'round',
+    externalTransactionId: 'refund-' + randomUUID(),
+    referenceExternalTransactionId,
+    kind: 'REFUND',
+    money: money('80.00'),
+  };
+  const refundIdempotencyKey = 'refund-key-' + randomUUID();
+  const pending = await http
+    .post('/wagering/transactions')
+    .set('Idempotency-Key', refundIdempotencyKey)
+    .send(refund)
+    .expect(202);
+
+  await http
+    .post('/wagering/transactions')
+    .set('Idempotency-Key', 'bet-key-' + randomUUID())
+    .send({
+      ...refund,
+      externalTransactionId: referenceExternalTransactionId,
+      referenceExternalTransactionId: undefined,
+      kind: 'BET',
+      money: money('80.00'),
+    })
+    .expect(200);
+
+  await using workerOrm = await MikroORM.init(
+    postgresConfig(container!.getConnectionUri()),
+  );
+  const em = workerOrm.em.fork();
+  const record = await em.findOneOrFail(WagerRecord, pending.body.transactionId);
+  const worker = new PendingReferenceRecoveryService(
+    new PendingReferenceClaimRepository(workerOrm.em),
+    new ProcessWagerTransaction(workerOrm.em),
+    new ConfigService(
+      validateEnvironment({
+        NODE_ENV: 'test',
+        DATABASE_URL: container!.getConnectionUri(),
+      }),
+    ),
+    new SchedulerRegistry(),
+  );
+
+  const due = record.referenceNextAttemptAt!;
+  await em.execute(
+    `UPDATE wager_transactions SET reference_next_attempt_at = ?, reference_expires_at = ?
+     WHERE status = 'PENDING_REFERENCE' AND id <> ?`,
+    [
+      new Date(due.getTime() + 48 * 60 * 60 * 1_000),
+      new Date(due.getTime() + 72 * 60 * 60 * 1_000),
+      pending.body.transactionId,
+    ],
+  );
+  expect(await worker.processDue(due)).toBe(1);
+  const current = await http
+    .get(`/wagering/transactions/${pending.body.transactionId}`)
+    .expect(200);
+  expect(current.body.status).toBe('PROCESSED');
+  await http
+    .post('/wagering/transactions')
+    .set('Idempotency-Key', refundIdempotencyKey)
+    .send(refund)
+    .expect(202, { ...pending.body, idempotentReplay: true });
+
+  const balance = await http.get(`/wallets/${walletId}`).expect(200);
+  expect(balance.body).toMatchObject({
+    balance: money('100.00'),
+    version: '3',
+  });
+  const reconciliation = await http
+    .post(`/wallets/${walletId}/reconciliation`)
+    .expect(200);
+  expect(reconciliation.body).toMatchObject({
+    consistent: true,
+    entryCount: '3',
   });
 });
 
