@@ -1,201 +1,178 @@
-# Architecture — Distributed Wagering Processor
+# Arquitetura do Distributed Wagering Processor
 
-## Purpose and current scope
+O serviço recebe operações de apostas por HTTP ou SQS e mantém saldo, transações e ledger no PostgreSQL. A consistência financeira depende de transações, locks e restrições do banco, inclusive quando há várias instâncias, mensagens duplicadas ou falhas de processo. A publicação de eventos acontece depois do commit, por uma Outbox transacional.
 
-The service processes provider wagers across multiple instances. PostgreSQL stores balances, ledger entries, idempotency keys, inbox and outbox. SQS provides at-least-once delivery; database transactions, constraints and locks protect financial state when messages are duplicated, workers race or processes fail.
+## Stack e decisões
 
-Specs 00–11 cover the financial service and distributed validation, including real process crash/restart. Spec 12 adds Nest refinements and feature-specific persistence ports without changing schema. Spec 13 aligns pre-release HTTP/SQS contracts with the challenge, moves all test execution to native Bun, and adds audited permanent failures. Local dependencies are defined in `docker-compose.yaml`.
+O desafio pede NestJS, TypeScript, PostgreSQL e SQS; Bun é o runtime e runner adotado no projeto. A solução usa ESM e TypeScript estrito. As escolhas adicionais são:
 
-## Technology decisions
+| Escolha | Motivo e custo |
+|---|---|
+| MikroORM 7.2 com driver PostgreSQL | Oferece Unit of Work, Identity Map e transações. Mappings ficam separados das entidades de domínio; o adapter concentra SQL, locks e erros de persistência. |
+| PostgreSQL como árbitro de concorrência | Locks por wallet e constraints funcionam entre processos, ao custo de serializar operações na mesma wallet. Wallets distintas podem avançar em paralelo. |
+| Inbox e Outbox no banco | Incluem deduplicação de comandos e intenção de publicação na transação financeira. Exigem workers, monitoramento e consumidores capazes de tratar eventos duplicados. |
+| MiniStack local e Testcontainers | Permitem exercitar PostgreSQL e SQS isolados nos testes. O emulador não comprova todos os comportamentos da AWS. |
+| `@nestjs/config` e `@nestjs/schedule` | Validam configuração e executam a recuperação de referências. O agendamento é local a cada processo; a coordenação é feita no PostgreSQL. |
 
-- **Runtime, package manager and test runner:** Bun 1.x, ESM and strict TypeScript. All suites run with `bun test` and use Bun's `vi.fn()` compatibility API for mocks. Nest CLI starts application processes with `--exec bun`; production runs Bun directly.
-- **HTTP framework:** NestJS 12. Group code by feature. `AppModule` registers the shared MikroORM connection from `db/postgres.config.ts` and `ScheduleModule.forRoot()` once; `WageringModule` wires the financial use cases, HTTP adapter, SQS workers and scheduled task services. The domain has no Nest dependency.
-- **ORM:** MikroORM 7.2.13 with PostgreSQL driver and Nest adapter 7.1.0. The challenge prefers its Unit of Work, Identity Map and transaction/lock support; the adapter peer ranges include Nest 12.
-- **Entity mapping:** persistence-only MikroORM mappings using `defineEntity`; domain objects remain plain TypeScript. The Nest adapter owns request context/lifecycle once registered with persistence setup.
-- **Database:** PostgreSQL 16 in local Compose. Constraints, transactions and row locks are the final guard for financial invariants.
-- **Queue emulator:** MiniStack 1.5.45 with SQS enabled. Emulator/FIFO behavior is not relied on for correctness.
-- **Local configuration:** `@nestjs/config` plus `validateEnvironment`; errors name the invalid key but never echo its value.
+O Compose local usa PostgreSQL 16 e MiniStack. As migrations SQL versionadas em `db/migrations/` são executadas sob demanda, não no bootstrap. O rollback inicial remove as tabelas financeiras e deve ser usado apenas em bancos descartáveis. Comandos e configuração estão no [README](./README.md).
 
-ORM packages are pinned to one MikroORM minor in `package.json`/`bun.lock`; upgrade them together. The persistence setup and migrations are implemented in spec 03, not in the domain. Avoid `schema:update` for durable environments; review and version SQL migrations.
+## Componentes e limites
 
-## Boundaries and module layout
-
-```text
-db/
-  postgres.config.ts              # explicit entity and migration registration
-  postgres-transaction.ts         # shared PostgreSQL transaction/retry helper
-  migrate.ts                      # migration command entry point
-  migrations/                     # shared PostgreSQL schema history
-src/
-  config/                         # environment parsing/validation
-  wagering/
-    domain/
-      entities/                   # Wallet, WagerTransaction, WalletLedgerEntry (*.entity.ts)
-      events/                     # integration event envelope and concrete events
-      value-objects/              # Money
-    application/                  # financial use cases, recovery, event policy and queries
-      ports/                      # transaction scope, read models and pending claims
-    infrastructure/
-      persistence/                # MikroORM transaction/read adapters and Nest bindings
-      persistence/entities/       # MikroORM mappings (spec 03)
-      persistence/pending-reference-claim.repository.ts # atomic due-row claim SQL
-      sqs/                        # AWS SDK, consumer, and outbox relay
-    tasks/                        # Nest scheduled task services
-    presentation/http/            # controllers, DTO validation and HTTP error mapping
-    observability/                 # Prometheus metrics and scrape endpoint
-  health/                          # liveness/readiness probes for PostgreSQL and SQS
+```mermaid
+flowchart LR
+    HTTP[API HTTP] --> Parser[Validação de entrada]
+    SQS[SQS de comandos] --> Consumer[Consumidor SQS]
+    Consumer --> Parser
+    Parser --> App[Casos de uso de wagering]
+    App --> Domain[Domínio: Money, wallet e transação]
+    App --> Ports[Ports de persistência]
+    Recovery[Agendador de referências] --> App
+    Recovery --> Claims[Port de claims]
+    Ports --> Adapter[Adapter MikroORM / PostgreSQL]
+    Claims --> Adapter
+    Adapter --> DB[(PostgreSQL: saldo, ledger, Inbox e Outbox)]
+    DB --> Relay[Relay da Outbox]
+    Relay --> Events[SQS de eventos]
 ```
 
-Unit tests sit beside their source files. Domain contracts (factory options, snapshots, event payloads and their related literal values) live in colocated `*.types.ts` files. Domain `*.entity.ts` files are plain TypeScript, not ORM mappings. Register only persistence mappings with MikroORM; do not scan the feature for all `*.entity.ts` files.
+O domínio em `src/wagering/domain/` não depende de NestJS, ORM, HTTP ou AWS SDK. HTTP e SQS compartilham o parser e o caso de uso de submissão. A aplicação usa ports específicos de wagering em `src/wagering/application/ports/`; não há repositório CRUD genérico nem Unit of Work transversal.
 
-The domain has no NestJS, MikroORM, AWS SDK, HTTP or infrastructure dependencies. HTTP and SQS call the same application use case. Application code accesses persistence through wagering-specific transaction, read and claim ports.
+`WageringPersistence.transaction()` fornece repositórios ligados ao mesmo `EntityManager` transacional. O adapter MikroORM abre e repete a transação com um fork novo por tentativa; os repositórios não fazem commit ou flush independentes. Leituras e claims de referências pendentes têm ports próprios. `WageringModule` faz os bindings; métricas e cliente SQS têm módulos próprios.
 
-`WageringPersistence.transaction()` supplies repositories that share one PostgreSQL transaction. The MikroORM adapter opens, commits and retries it with a fresh fork per attempt, passing the callback's EntityManager to each repository. Repositories do not flush or commit independently. Domain decisions, replay/conflict decisions and event construction stay in application/domain; mappings, SQL, row locks and conditional updates stay in infrastructure. There is no generic repository or cross-feature Unit of Work.
+## Dinheiro e ledger
 
-The transaction-scoped repositories live in `wallet.repository.ts`, `wager.repository.ts`, `inbox.repository.ts`, `ledger.repository.ts` and `outbox.repository.ts`. The Nest-injected adapter creates a new set inside each transaction callback. Their constructors receive the same callback EntityManager; they do not hold a singleton transaction or root manager.
+`Money` é imutável e guarda unidades menores em `bigint`. Contratos e eventos usam, por exemplo, `{ "amount": "25.00", "currency": "BRL" }`. A entrada exige string decimal não negativa com exatamente duas casas; formato ou precisão inválidos são rejeitados, sem arredondamento. A moeda é validada pela lista de moedas do ICU disponível no Bun, e operações entre moedas diferentes são rejeitadas. Valores negativos existem apenas em operações internas explícitas.
 
-The adapter retains up to three attempts for deadlocks (`40P01`), serialization failures (`40001`) and known uniqueness races. Wallet uniqueness becomes `WALLET_ALREADY_EXISTS`; remaining driver errors are translated into application persistence errors (transient, explicitly allowlisted permanent, or internal), without leaking ORM exceptions through ports or converting infrastructure failures into business rejection. Read and pending-claim adapters follow the same error boundary.
+O limite dos casos de uso é `999999999999999999.99`. Uma entrada maior retorna `AMOUNT_OUT_OF_RANGE`; um crédito válido que ultrapassaria o saldo máximo gera rejeição persistida `BALANCE_LIMIT_EXCEEDED`. O próprio `Money` mantém precisão arbitrária. No PostgreSQL, valores são `NUMERIC`, com checks de escala e magnitude para rejeitar precisão excedente em vez de arredondá-la. Dinheiro não passa por `number`.
 
-`WageringModule` owns the HTTP adapter, queries, submission/recovery use cases, SQS consumer, outbox relay and scheduled task. It binds the transaction, read and claim ports directly to their concrete PostgreSQL adapters, without a separate persistence module; `WagerMetricsModule` owns mandatory metrics and their endpoint; `WagerQueuesModule` owns the shared SQS client. Wagering re-exports only the queues module needed by `HealthModule`, not its internal use cases or metrics. No duplicate providers or global feature modules are required.
+Cada mudança de saldo gera um lançamento na mesma transação SQL. `LOSS`, rejeições e abertura com saldo zero não geram lançamento. O ledger é append-only: trigger bloqueia `UPDATE`, `DELETE` e `TRUNCATE`; unicidade limita a um lançamento por transação e wallet. Foreign keys compostas e checks protegem vínculos de wallet, moeda, transação, valor e aritmética. A versão da wallet começa em 1 e só aumenta quando o saldo muda.
 
-The task in `wagering/tasks/` depends on `PendingReferenceClaims` and `RecoverPendingReference`, not a concrete repository or submission processor. The infrastructure claim adapter owns the atomic due-row SQL and lease assignment; the task owns scheduling and per-claim orchestration. `appendWagerEvents` shares event policy between submission and recovery without sharing their orchestration or duplicating persistence. HTTP-only tests override background providers to avoid polling. The shared input parser validates both external boundaries without adding framework or ORM dependencies to the domain.
+## Fluxo transacional e concorrência
 
-## Money representation
+```mermaid
+sequenceDiagram
+    participant C as HTTP ou consumidor SQS
+    participant A as Caso de uso
+    participant DB as PostgreSQL
+    participant R as Relay Outbox
+    participant Q as SQS de eventos
+    C->>A: Comando validado
+    A->>DB: BEGIN e reserva da Inbox para SQS
+    A->>DB: Consultar replay / conflito
+    A->>DB: SELECT wallet FOR UPDATE
+    A->>DB: Consultar replay novamente
+    A->>A: Aplicar regras de domínio
+    A->>DB: Transação, chave, saldo/ledger quando aplicáveis e Outbox
+    A->>DB: COMMIT
+    A-->>C: Resultado e ACK do SQS após commit
+    R->>DB: Claim de eventos confirmados
+    R->>Q: Publicar evento
+    R->>DB: Marcar publicado se lease ainda válido
+```
 
-- Public contracts and integration events carry `{ "amount": "25.00", "currency": "BRL" }` only. Amounts must never be represented as JavaScript `number`, float or double.
-- `Money` stores signed minor units as arbitrary-precision JavaScript `bigint`; fixed scale is exactly two decimal places. `Money.from` accepts nonnegative decimal strings with exactly two fractional digits and rejects rather than rounds invalid input. Negative values are produced only by explicit arithmetic operations. Currency codes must appear in Bun's ICU-backed `Intl.supportedValuesOf('currency')` list; no hand-maintained registry or extra dependency is needed. Arithmetic and comparison stay in `bigint`.
-- PostgreSQL stores exact values as `NUMERIC` with checks requiring scale 2 and a magnitude within the `NUMERIC(20,2)` range. Unlike the typmod alone, these checks reject over-precision rather than round it. MikroORM/driver values are handled as decimal strings and converted directly to/from integer minor units. No path converts a monetary value through `number`.
-- The wagering limit is `999999999999999999.99` in any supported currency. Input amounts above it fail with `AMOUNT_OUT_OF_RANGE` before a database transaction; a valid credit that would raise the wallet above the limit is persisted as `REJECTED` with `BALANCE_LIMIT_EXCEEDED`, without a balance change or ledger entry. `Money` itself retains arbitrary precision. The domain rejects cross-currency operations; negative values are reserved for internal arithmetic.
+O diagrama mostra o caminho normal. Um replay pode retornar antes do lock; erros causam rollback. A reserva Inbox só existe para comandos SQS. Rejeições e operações sem movimento não alteram saldo nem ledger.
 
-## PostgreSQL transactions and concurrency
+O lock `SELECT ... FOR UPDATE` serializa decisões sobre uma `walletId`. O update de saldo também confere saldo e versão anteriores, e o banco impõe saldo não negativo. Duas apostas distintas de `80.00` sobre `100.00` não podem ambas debitar: uma é processada e a outra recebe `INSUFFICIENT_FUNDS`. Wallets diferentes não compartilham um lock global.
 
-- The concurrency unit is `walletId`. A financial command locks the wallet row with a PostgreSQL row-level `SELECT ... FOR UPDATE` inside the transaction-scoped EntityManager. Different wallets remain parallel; a hot wallet is serialized.
-- Balance changes issue a conditional update matching the locked wallet's previous balance and version. PostgreSQL also rejects negative balances with a schema check.
-- The same SQL transaction writes wager, idempotency binding, wallet balance/version when changed, ledger and outbox. For SQS, an Inbox reservation joins this transaction before any wallet lock. PostgreSQL uniqueness arbitrates duplicate Inbox inserts, and a rollback removes the reservation so the command remains eligible for redelivery.
-- The persistence adapter uses `db/postgres-transaction.ts` to retry the entire callback in a fresh EntityManager fork up to **3 attempts** for `40P01`/`40001`, or known uniqueness races for keys, external IDs and active reversals. Only recognized domain failures become `REJECTED`. Unexpected database errors abort and become sanitized application `PersistenceError`s. The allowlisted `22001` may trigger a separate FAILED audit after rollback, as described under [HTTP and event contracts](#http-and-event-contracts); unknown/internal and transient errors do not.
-- `wallet.version` starts at 1 and increments only when balance changes. `LOSS`, rejection and zero-opening do not increment it.
-- The SQL migration is authoritative for checks, foreign keys and indexes. `wallets` is unique by `(player_id, currency)`. `wager_transactions` holds amount/currency, state, hash, first response, both reference IDs and reference scheduling/lease fields. A partial unique index reserves `(provider_id, wallet_id, reference_external_transaction_id, kind)` for active and processed reversals, so a pending request on another wallet cannot reserve the legitimate reversal. `wallet_ledger_entries` is unique by `(wallet_id, transaction_id)`; composite FKs enforce wallet/currency and wager/wallet/currency/amount, a check enforces arithmetic, and a trigger blocks UPDATE, DELETE and TRUNCATE. Another trigger blocks changes to terminal wagers. `inbox_messages` is unique by consumer/message. `outbox_messages` uses event ID as primary key with payload, attempts, availability, lease and publication timestamps.
-- Migrations live in the shared `db/migrations/` directory and are registered explicitly in `db/postgres.config.ts`. They run on demand, not on Nest startup. The initial `down` drops financial tables and is for disposable databases only; use forward migrations or restore a backup in durable environments.
+O adapter repete a transação inteira, em fork novo, por até três tentativas para deadlock `40P01`, falha de serialização `40001` e corridas de unicidade conhecidas. Uma violação de unicidade aborta a tentativa inteira; a próxima lê o vencedor. Erros de infraestrutura não viram rejeição de negócio automaticamente. A migration também protege estados terminais com trigger e define unicidades, foreign keys, checks e índices.
 
-## Idempotency and canonical payload
+## Idempotência
 
-- `Idempotency-Key` is mandatory for HTTP submission. A provider chooses one key per business operation and sends the same key and payload on every retry, including after a timeout with an unknown outcome. The key is unique per provider, not globally: `(provider_id, idempotency_key)`.
-- The provider-scoped external ID `(provider_id, external_transaction_id)` is independently unique.
-- Compute `payloadHash` with SHA-256 over canonical JSON with lexicographically ordered keys for these business fields: `providerId`, `externalTransactionId`, `playerId`, `walletId`, `roundId`, `gameId`, `kind`, `money.amount`, `money.currency`, and `referenceExternalTransactionId` when present. Exclude the idempotency header itself and transport metadata.
-- The first response is stored in `wager_transactions.response_snapshot`. The `wager_idempotency_keys` table binds `(provider_id, idempotency_key)` to a transaction of that provider. Same key and hash replay the original response; a new key with the same external ID/hash binds to that same response. A different hash conflicts. Wallet UUID and Money are normalized before hashing. The balance snapshot is `null` for a player mismatch to avoid leaking another player's balance.
+`Idempotency-Key` é obrigatório no HTTP e único por provider. O provider deve reenviar a mesma chave e os mesmos dados em qualquer retry, inclusive após timeout. O ID externo também é único por provider.
 
-Idempotency and wallet locking address different races:
+A aplicação calcula SHA-256 sobre JSON canônico dos campos de negócio: provider, ID externo, player, wallet, rodada, jogo, tipo, valor, moeda e referência quando presente. UUID e Money são normalizados; chave idempotente e metadados de transporte ficam fora do hash. `wager_idempotency_keys` vincula a chave à transação, que guarda o hash e o snapshot da primeira resposta.
 
-- **Same operation:** the use case checks for replay before locking the wallet, and checks again after acquiring the lock in case another request committed while it waited. If requests race across different wallets, PostgreSQL uniqueness constraints on the key and external ID still arbitrate the collision. The losing transaction rolls back in full, including any balance change, ledger entry and outbox record. A bounded retry in a fresh transaction reads the winner's hash and returns either a replay or `TRANSACTION_ID_CONFLICT`. For example, a bet that originally left `80.00` replays `80.00` with `idempotentReplay: true`, even if the current balance is `85.00`.
-- **Different operations on the same wallet:** different keys do not prevent two bets from competing for funds. `SELECT ... FOR UPDATE` serializes those balance decisions. With a balance of `100.00` and two distinct bets of `80.00`, one succeeds and the other sees `20.00` and is rejected with `INSUFFICIENT_FUNDS`. Wallets with different IDs can continue in parallel.
+- Mesma chave e hash retornam o snapshot original com `idempotentReplay: true`, inclusive o saldo observado naquela resposta.
+- Nova chave com mesmo ID externo e hash é vinculada à transação existente, sem novo efeito.
+- Hash diferente para a chave ou ID externo retorna `TRANSACTION_ID_CONFLICT`.
 
-## Domain rules and state transitions
+A aplicação verifica replay antes e depois do lock da wallet. Constraints resolvem colisões que envolvem wallets diferentes; o retry lê o resultado confirmado. Para incompatibilidade de player, o snapshot usa saldo `null` para não expor saldo de outra pessoa. Idempotência impede repetir uma operação; o lock da wallet controla operações distintas que disputam o mesmo saldo.
 
-Kinds are `OPENING` (internal only), `BET`, `WIN`, `LOSS`, `REFUND`, `ROLLBACK`.
+## Operações e estados
 
-- `OPENING`: credits a positive initial balance with one CREDIT; zero opening creates no ledger row.
-- `BET`: debits with one DEBIT entry when processed.
-- `WIN`: credits with one CREDIT entry.
-- `LOSS`: records the outcome without balance movement or ledger entry.
-- `REFUND`: credits and reverses a processed BET with one CREDIT entry.
-- `ROLLBACK`: applies the inverse of a processed BET/WIN/REFUND with one inverse entry.
+| Tipo | Efeito |
+|---|---|
+| `OPENING` | Interno; abertura positiva credita e cria lançamento. Não é aceito por HTTP ou SQS. |
+| `BET` | Debita se houver saldo; caso contrário é rejeitada. |
+| `WIN` | Credita; pode referenciar uma `BET` da mesma rodada. |
+| `LOSS` | Registra resultado processado sem alterar saldo, versão ou ledger. |
+| `REFUND` | Credita a reversão integral de uma `BET` processada. |
+| `ROLLBACK` | Inverte integralmente uma `BET`, `WIN` ou `REFUND` processada. |
 
-`WIN` may optionally reference a BET in the same round. Refund/rollback require a reference from the same provider, player, wallet, currency and round, and exact full-value reversal. REFUND only reverses BET; ROLLBACK reverses BET, WIN or REFUND. The same referenced transaction cannot be reversed twice by the same kind. A reversal that would make balance negative is rejected with its own failure code.
-
-Allowed transitions:
+Reversões exigem referência do mesmo provider, player, wallet, moeda e rodada, com valor integral igual. A mesma transação referenciada não pode ser revertida duas vezes pelo mesmo tipo. A reserva para reversões ativas e processadas usa `(provider_id, wallet_id, reference_external_transaction_id, kind)`. Uma reversão que deixaria o saldo negativo recebe `REVERSAL_WOULD_OVERDRAW`, distinto de saldo insuficiente para aposta.
 
 ```text
-PENDING          -> PROCESSED | REJECTED | FAILED | PENDING_REFERENCE
+PENDING           -> PROCESSED | REJECTED | FAILED | PENDING_REFERENCE
 PENDING_REFERENCE -> PROCESSED | REJECTED | FAILED
-PROCESSED         -> terminal
-REJECTED          -> terminal
-FAILED            -> terminal
+PROCESSED, REJECTED, FAILED -> terminais
 ```
 
-Attempting to transition a terminal state is a programming error. A `REFUND`/`ROLLBACK` target that is absent or exists in a compatible nonterminal state leads to durable `PENDING_REFERENCE`, not an infrastructure failure. An existing target with mismatched identity, kind or amount is rejected immediately; a `REJECTED`/`FAILED` target cannot be reversed. Other transaction kinds cannot enter `PENDING_REFERENCE`. A provider cannot submit `OPENING` through HTTP or SQS.
+Transicionar a partir de um estado terminal é erro de programação. Se a referência de `REFUND` ou `ROLLBACK` estiver ausente ou em estado não terminal compatível, a operação fica em `PENDING_REFERENCE`. Referência incompatível ou terminal rejeitada/falha não pode ser revertida. Códigos de falha estáveis incluem `INVALID_REFERENCE`, `REVERSAL_ALREADY_APPLIED`, `REVERSAL_AMOUNT_MISMATCH`, `CURRENCY_MISMATCH` e `WALLET_PLAYER_MISMATCH`.
 
-`Wallet.apply()` marks a successful provider transaction as `PROCESSED`, including `LOSS` without a ledger entry or version increment. Validation failures leave both domain objects unchanged; the application records business rejections separately. This only prevents reapplying the same object; PostgreSQL still enforces durable idempotency. `WagerTransaction.rehydrate()` checks snapshot invariants without enforcing the current provider creation rules.
+A recuperação persiste tentativas, próximo horário e expiração. O primeiro retry ocorre após um segundo, com backoff exponencial até 15 minutos; após 20 tentativas ou 24 horas, o que ocorrer primeiro, a transação é rejeitada com `REFERENCE_NOT_FOUND`. Cada processo agenda sua varredura, mas o claim usa `FOR UPDATE SKIP LOCKED` e lease de 60 segundos. O caso de uso verifica o token e bloqueia a transação pendente e a wallet antes de alterar estado, saldo, ledger e Outbox atomicamente. Falha transitória desfaz a tentativa; lease expirado permite nova recuperação. O replay preserva o snapshot original de aceite; a consulta da transação mostra o estado atual.
 
-Stable business failure codes include `INSUFFICIENT_FUNDS`, `BALANCE_LIMIT_EXCEEDED`, `REVERSAL_WOULD_OVERDRAW`, `REFERENCE_NOT_FOUND`, `INVALID_REFERENCE`, `REVERSAL_ALREADY_APPLIED`, `REVERSAL_AMOUNT_MISMATCH`, `CURRENCY_MISMATCH`, `WALLET_PLAYER_MISMATCH` and `TRANSACTION_ID_CONFLICT`. `PROCESSING_FAILED` identifies persisted terminal failures. The exact enum is owned by the domain spec; never make clients parse the error message.
+## SQS, Inbox e Outbox
 
-## HTTP and event contracts
+O envelope de comando é `{ messageId, type: "WagerTransactionRequested", occurredAt, data }`, com `idempotencyKey` dentro de `data`. `occurredAt` deve ser ISO válido, mas timestamp e correlação não entram no hash de negócio. A Inbox usa `(consumerName, messageId)` e um hash dos dados de negócio e da chave; reutilizar o mesmo ID com outro comando causa `INBOX_PAYLOAD_CONFLICT`.
 
-HTTP contracts follow the challenge: creation accepts `initialBalance`; wallet responses expose `id` and a numeric `version`; external lookup uses `/providers/:providerId/wagering/transactions/:externalTransactionId`; reconciliation exposes numeric `checkedEntries`. Domain/persistence keep bigint versions and decimal Money strings. Nonmonetary integer serialization must reject unsafe integers rather than silently lose precision. Internal application commands may retain their existing names. This is an intentional correction of pre-release public contracts, not a database migration.
+Inbox, operação financeira e Outbox compartilham a transação. O consumidor confirma a mensagem apenas após commit, inclusive para rejeição de negócio, aceite pendente e `FAILED` auditado. Se o processo cair entre commit e ACK, a redelivery encontra a Inbox e não repete o efeito. Falhas transitórias não recebem ACK e usam backoff de 2 a 60 segundos conforme o número de recebimentos. Falhas permanentes são liberadas para redrive; a configuração local usa DLQ após cinco recebimentos. Há duas lanes de long polling por instância. No shutdown, novos recebimentos são interrompidos e o trabalho em andamento é aguardado; em encerramento forçado, a visibilidade permite redelivery. FIFO e deduplicação do broker são otimizações, não a base da consistência.
 
-SQS accepts `{ messageId, type: 'WagerTransactionRequested', occurredAt, data }`, with `idempotencyKey` inside `data`. A valid ISO timestamp is required but excluded from the business/Inbox hash. New integration events put their domain data under `data`; balance changes include the ledger transaction, direction, amount, before/after balances and wallet version.
+O relay seleciona eventos disponíveis com `FOR UPDATE SKIP LOCKED`, atribui token e lease de 30 segundos e libera os locks antes de chamar SQS. Marca publicado somente após aceite do SQS e enquanto o lease com o mesmo token estiver válido. Um crash após publicação e antes da marcação pode gerar entrega duplicada: consumidores devem deduplicar por `eventId`. Falhas mantêm o evento persistido e usam backoff exponencial de um segundo até 15 minutos.
 
-The relay also publishes already committed legacy Outbox envelopes containing `payload` unchanged, preserving their event IDs and financial strings. External consumers must support the new contract before a real rollout.
+Os eventos incluem `WagerTransactionProcessed`, também para `LOSS`; `WagerTransactionRejected`; `WagerTransactionPendingReference`; e `WalletBalanceChanged` somente quando o saldo muda. `WagerTransactionFailed` representa falha permanente auditada. Envelopes novos carregam tipo, versão, IDs de evento, agregado, correlação e causação quando aplicável, timestamp e `data`; Money continua string decimal. Envelopes legados já confirmados com `payload` permanecem publicáveis sem trocar o `eventId`.
 
-After a confirmed rollback caused by storage error `22001` (value too long), a fresh transaction may record `FAILED` with `PROCESSING_FAILED`. It reserves the Inbox, checks replay before and after the wallet lock, and writes the wager, key and Outbox event without changing balance or ledger. If a concurrent request committed first, the new transaction replays its result. If the audit cannot commit, the consumer does not acknowledge the message. Pending-reference recovery uses the same policy and keeps its original accepted snapshot.
+## Falhas e contratos HTTP
 
-`WagerTransactionFailed` reports this audited outcome. Transient and unknown/internal errors do not become terminal automatically. Constraint and invariant violations remain internal errors rather than business rejections. SQS releases permanent failures for bounded redrive and applies backoff to transient/internal errors.
+| Resultado | HTTP | Persistência e efeito |
+|---|---:|---|
+| Entrada inválida / recurso inexistente | 400 / 404 | Sem efeito financeiro. |
+| Wallet duplicada ou conflito idempotente | 409 | Sem segundo efeito financeiro. |
+| Operação processada | 200 | Resultado e snapshot original persistidos. |
+| Referência pendente | 202 | `PENDING_REFERENCE` persistido para recuperação. |
+| Rejeição de negócio | 422 | `REJECTED` e `failureCode` persistidos, sem lançamento. |
+| Dependência transitória | 503 | Não é convertida em rejeição; reenviar mesma chave e payload. |
+| Falha interna ou permanente auditada | 500 | Erro interno é sanitizado; `FAILED` auditado preserva snapshot para replay. |
 
-Test scripts use `bun --no-env-file test`, with `bunfig.toml` and `test/setup.ts`. Unit, e2e and integration suites have separate commands; integration tests receive URLs from Testcontainers. Nest also ignores `.env` when `NODE_ENV=test`.
+Somente após rollback confirmado do erro determinístico allowlisted `22001` pode ocorrer nova transação de auditoria `FAILED`/`PROCESSING_FAILED`. Ela reserva Inbox quando aplicável, verifica replay antes e depois do lock e grava transação, chave e evento na Outbox, sem alterar saldo ou ledger. Se outra requisição venceu a corrida, retorna seu resultado. Se a auditoria falhar, SQS não recebe ACK e o erro permanente segue para redrive. Erros desconhecidos, violações de constraints e falhas transitórias não se tornam `FAILED` automaticamente.
 
-Bun 1.4.4 provides `vi.fn()`, spies and fake timers. A bounded polling helper replaces `vi.waitFor`, which is unavailable in that version. The `await-thenable` lint rule is disabled only for tests because Bun types its async matchers as returning void; the assertions still await `resolves` and `rejects`.
+A API cria e consulta wallets, pagina ledger, submete e consulta transações por ID interno ou por `/providers/:providerId/wagering/transactions/:externalTransactionId`, e executa reconciliação. A criação recebe `initialBalance`; respostas de wallet expõem `id` e `version` numérica. O cursor do ledger usa `(created_at, id)` e é opaco e específico da wallet; a paginação não é um snapshot entre requisições. A reconciliação compara saldo e soma exata do ledger em uma consulta, expõe `checkedEntries` numérico, registra e contabiliza divergências, sem corrigir o saldo. Inteiros não monetários são verificados quanto à precisão segura.
 
-## HTTP response policy
+## Autenticação e exposição
 
-- Invalid/missing/unsupported input: **400**, with no financial transaction/effect.
-- Wallet already exists or idempotency payload conflicts: **409**, with no second financial effect.
-- Business rule rejection: **422**, with `REJECTED` and failure code persisted; no ledger.
-- Processed transaction: **200**, with result and original balance snapshot persisted.
-- Waiting for reference: **202**, with `PENDING_REFERENCE` persisted for worker retry.
-- Transient database/dependency failure: **503**, never converted to a business rejection; retry semantics are documented.
-- Audited permanent transaction failure: **500**, with terminal `FAILED`/`PROCESSING_FAILED` and its response snapshot persisted. Replays preserve this result. Unknown internal errors also return sanitized 500, but do not create a financial outcome.
-- Resource not found on query: **404**, with no mutation.
+Não implementei autenticação porque não tinha familiaridade suficiente com Keycloak e o prazo não permitia estudá-lo e integrá-lo com confiança. Autenticação também não era pontuada no desafio. A API não deve ser exposta publicamente como está; endpoints operacionais também precisam de restrição de rede.
 
-Submit sets dynamic status and `X-Correlation-Id` via `@Res({ passthrough: true })`, then returns the result through Nest serialization/interceptors instead of calling Express `.json()`. The HTTP filter consumes application `PersistenceError`, not MikroORM exceptions.
+Uma extensão possível é integrar um IdP externo via OIDC, como Keycloak, com um guard real em `WageringController`, validando credenciais e vinculando a identidade verificada do provider ao comando. Não há tabela local de senhas nem guard que simule autenticação. Health permanece aberto. SQS é tratado como canal interno confiável, mas identidade e dados do provider continuam sujeitos às regras de domínio.
 
-The [project README](./README.md) documents routes and payloads. Ledger pagination uses a wallet-scoped keyset cursor over `(created_at, id)`; it is not a snapshot across requests. Reconciliation reads the wallet and exact SQL ledger sum in a single statement, logs/counts discrepancies without logging balance values, and never updates the wallet. `/health/live` is process-only; `/health/ready` checks PostgreSQL and all configured SQS queues with a one-second timeout and sanitized failures.
+## Observabilidade e evidências
 
-## SQS, Inbox and failure handling
+Logs JSON incluem IDs de correlação, mensagem, transação, wallet e provider quando disponíveis; omitem payload financeiro completo e valores monetários, além de campos sensíveis. `/metrics` expõe resultados por estado, duplicatas, retries, conflitos, latência, divergências de reconciliação, backlog e lag da Outbox, referências pendentes e profundidade aproximada da DLQ. Os coletores de gauges são best effort, com timeout de um segundo. `/health/live` verifica o processo; `/health/ready` consulta PostgreSQL e as filas configuradas, também com timeout de um segundo.
 
-- Command queue: `wager-transactions.fifo`; DLQ: `wager-transactions-dlq.fifo`. Local names are configured through environment and provisioned by the SQS adapter. Configure `maxReceiveCount: 5`; the DLQ is diagnostic/operational, not a replacement for persistent idempotency.
-- The consumer uses `wager-transactions-v1` and the stable envelope `messageId` as the Inbox key. The Inbox hashes `[businessPayloadHash, idempotencyKey]` as SHA-256 over JSON; correlation metadata does not affect the hash. A changed command under the same message ID is `INBOX_PAYLOAD_CONFLICT`, not a replay.
-- Terminal business results, audited FAILED results and durably accepted pending commands are acknowledged after commit. Transient failures are not acknowledged and use receive-count backoff from 2 to 60 seconds. Permanent errors release visibility for broker redrive after five receives. Two long-poll lanes run per instance. Shutdown cancels new receives and drains in-flight work before closing SQS/PostgreSQL; on forced termination the 60-second visibility window handles redelivery.
-- FIFO, message group IDs and broker deduplication are optimizations only. PostgreSQL constraints and transaction locks guarantee correctness across instances.
+| Garantia ou comportamento | Mecanismo | Testes relevantes |
+|---|---|---|
+| Dinheiro exato e regras de wallet | `bigint`, escala fixa, validação de moeda e operações de domínio | `src/wagering/domain/value-objects/money.spec.ts`, `src/wagering/domain/entities/wallet.entity.spec.ts` |
+| Integridade e imutabilidade persistentes | Checks, FKs, unicidade e triggers na migration | `test/postgres.integration-spec.ts` |
+| Idempotência e disputa por saldo entre processos | Hash, constraints, replay, lock de wallet e retry transacional | `test/wagering.integration-spec.ts`, `test/wagering-processes.integration-spec.ts` |
+| Inbox, Outbox e recuperação após falha | Commit atômico, ACK posterior, leases e redelivery | `test/wagering-sqs.integration-spec.ts`, `test/wagering-processes.integration-spec.ts` |
+| Referência fora de ordem | Estado persistido, claim com lease e retry limitado | `src/wagering/application/reference-recovery-policy.spec.ts`, `test/wagering.integration-spec.ts` |
+| HTTP, reconciliação e respostas | Adapters HTTP e consulta de saldo/ledger | `test/wagering-http.integration-spec.ts`, `test/wagering-submit.e2e-spec.ts` |
+| Separação entre aplicação e infraestrutura | Ports específicos e bindings Nest | `src/wagering/wagering-boundaries.spec.ts` |
 
-## Transactional outbox
+Os testes de integração usam Testcontainers com URLs dinâmicas, sem banco de desenvolvimento, Compose ou `.env`. A suíte multiprocesso inicia três processos independentes, testa 50 submissões duplicadas, apostas concorrentes, wallets distintas e `SIGKILL` após commit e antes do ACK; também verifica saldo reconstruído pelo ledger. Os testes SQS cobrem concorrência de publishers e recuperação de publicação. Os comandos de build, lint e testes estão no README. Estas referências descrevem a cobertura existente, não uma execução realizada durante a edição deste documento.
 
-- Events are written into PostgreSQL in the financial transaction. The relay publishes to the standard SQS integration queue `wager-events`; change the name only with a documented compatibility decision.
-- Spec 07 relays claim unpublished rows due by `available_at` with no live lease. In one short transaction, select ordered by `(available_at, event_id)` using `FOR UPDATE SKIP LOCKED`, then set a unique `lease_token`, `lease_until` (30 seconds) and increment attempts. Release locks before calling SQS; complete only while the claim token still matches and the lease is live.
-- Mark an event published only after SQS accepts it. A crash after publish but before marking can redeliver the same `eventId`; delivery is at-least-once, and downstream consumers deduplicate by ID.
-- Retry with exponential backoff starting at 1 second, capped at 15 minutes. Confirmed events, including invalid stored payloads, stay durable on failure. Inspect structured `outbox_publish_retry` logs for event ID, attempts and lag; fix the event/broker issue and let the relay retry. `/metrics` exports publish lag, unpublished backlog and oldest-event age.
-- Required events: `WagerTransactionProcessed` including LOSS; `WagerTransactionRejected`; `WalletBalanceChanged` only for changed balance; `WagerTransactionPendingReference`. Envelope includes `eventId`, type/version, aggregate/correlation/causation IDs, timestamp and Money strings under `data`. `WagerTransactionFailed` additionally reports audited permanent failure. `WalletBalanceChanged.data` carries the ledger transaction/direction/amount, before/after balances and numeric wallet version, only when balance changes.
+## Perguntas frequentes
 
-## Out-of-order references
+**Por que não confiar em FIFO?** FIFO ajuda na ordenação e deduplicação do broker, mas não substitui Inbox persistente, constraints e lock para requisições HTTP, redelivery e concorrência entre instâncias.
 
-- `PENDING_REFERENCE` items persist attempts, `reference_next_attempt_at` and a 24-hour expiry. Initial retry is scheduled after 1 second; after each unresolved attempt the delay doubles, capped at 15 minutes. The terminal policy is **20 attempts or 24 hours**, whichever comes first. `REFERENCE_WORKER_INTERVAL_MS` (default 1000, range 100–60000) and `REFERENCE_WORKER_BATCH_SIZE` (default 10, range 1–100) configure polling.
-- `PendingReferenceRecoveryService` in `src/wagering/tasks/` registers a runtime-configured interval through Nest's `SchedulerRegistry` (`@nestjs/schedule`) and performs an initial pass during application bootstrap. The interval is local to each process; the scheduler is not a distributed lock. It delegates the atomic `FOR UPDATE SKIP LOCKED` claim and 60-second lease assignment through `PendingReferenceClaims`, implemented by `PendingReferenceClaimRepository` in `infrastructure/persistence/`. Claiming does not increment the business-attempt count. The task calls the separate `RecoverPendingReference` use case; recovery locks the pending wager and then its wallet, checks the lease token, and applies the existing domain validation and wallet operation through `WageringPersistence.transaction()` (implemented with a fresh MikroORM transaction).
-- A successful recovery writes wager status, wallet balance/version, ledger and processed/balance-changed events atomically. An incompatible reference, overdraw or exhausted retry policy writes a terminal rejection and `WagerTransactionRejected` through the same Outbox transaction. The original `response_snapshot` remains unchanged for idempotent replay; transaction queries expose the current status.
-- The task skips a local tick while its prior pass is running, clears its registered interval and awaits in-flight work during shutdown. A transient database failure rolls back the financial transaction and attempt increment; the lease expires and another process can retry. Crashes after claim similarly recover after lease expiry. No schema migration was needed because the lease, attempt and scheduling columns/index were introduced in spec 03.
+**Por que replay retorna saldo antigo?** A resposta original foi persistida para que um retry após timeout tenha o mesmo resultado. A consulta da wallet fornece o saldo atual.
 
-## Authentication decision
+**O evento pode ser entregue mais de uma vez?** Sim. Uma queda depois do publish e antes da marcação na Outbox causa republicação; o consumidor precisa deduplicar por `eventId`.
 
-Authentication is omitted for this challenge because it is explicitly unscored. There is no local user/password table, Keycloak container or pass-through guard. Before exposing the API, connect a real external OIDC/provider identity guard to `WageringController` with `@UseGuards` and bind verified provider identity to the command. Health remains open. SQS is an internal channel, but provider identity and transaction data are still domain-validated. Nest Mau is not a deployment target (confirmed for spec 12); its scaffold dependency and deploy script are removed.
+**Uma referência pendente mantém o mesmo resultado para sempre?** A consulta mostra o estado atualizado após recuperação. O replay da submissão mantém o snapshot original de aceite.
 
-## Configuration and local development
+## Limitações
 
-`src/config/environment.ts` validates `NODE_ENV`, `PORT`, `DATABASE_URL`, AWS region/optional endpoint/credentials, queue names, `REFERENCE_WORKER_INTERVAL_MS` and `REFERENCE_WORKER_BATCH_SIZE`. Only development receives a local PostgreSQL URL default; test and production require an explicit URL, and production requires an AWS region. Integration tests inject the URL from their Testcontainers PostgreSQL instance. Error messages identify the invalid setting but never echo credentials.
-
-- Host-run API connects to `localhost:5432` and MiniStack at `http://localhost:4566`.
-- A containerized API should use Compose service names (`postgres`, `ministack`) rather than host `localhost`.
-- `docker compose down` preserves named volumes; `docker compose down -v` deletes local database/emulator state.
-- The Nest CLI uses `--exec bun` for application execution; the build emits `dist/src/` and `dist/db/`; `bun run start:prod` runs `dist/src/main.js`.
-
-## Observability and validation
-
-Nest `ConsoleLogger` emits flattened JSON logs to stdout and redacts fields named `authorization`, `accessKeyId`, `awsAccessKeyId`, `secretAccessKey`, `awsSecretAccessKey`, `token`, `money`, `amount`, `payload` and `data`. Financial use cases log status and available correlation/message/transaction/wallet/provider IDs, never the full command, event or monetary values. The HTTP exception filter logs stable failure codes and correlation ID when the controller has set one; SQS and outbox paths log their durable event/message context.
-
-`GET /metrics` uses `@prometheus-io/client` and bounded labels only (`status`, `source`, `component`, `sqlstate`). It exports transaction outcomes, duplicate deliveries, retries, deadlock/serialization conflicts, processing latency, reconciliation mismatches, outbox publish lag/backlog/age, pending-reference count/age, and approximate DLQ depth. PostgreSQL gauge collection is a short read-only query on a forked EntityManager; SQS metrics use `GetQueueAttributes`. Both are best effort with a one-second timeout, and expose collector success/error metrics without affecting the financial path. Health endpoints are open and should be network-restricted with the unauthenticated API; liveness has no remote dependency, readiness checks PostgreSQL `SELECT 1` and all three queues.
-
-Use-case unit tests use small port/repository fakes without ORM mocks; real database integration remains the evidence for atomicity and concurrency. Boundary tests reject ORM/mapping/SQL-helper imports in application/domain and assert minimal exports. Negative Nest composition tests require persistence and metrics bindings; an e2e response interceptor verifies submit remains in Nest's response pipeline. Spec 12 originally passed build, lint, 133 unit tests, 5 e2e and 31 integration tests. After spec 13, native Bun validation passed build, lint, full TypeScript, **155 unit tests, 5 e2e and 36 integration tests**; PostgreSQL up/down/up and constraints passed without schema/migration edits. New real-service tests prove HTTP FAILED/replay, atomic SQS FAILED/Inbox/Outbox without balance movement, no ACK and eventual DLQ when the audit cannot commit, permanent failure during reference recovery, and publication of legacy committed envelopes. The audit-redrive case uses dedicated FIFO/DLQ queues and bounded polling rather than relying on shared queue receipt history.
-
-The integration suites start isolated PostgreSQL and MiniStack with Testcontainers and inject dynamic URLs; they do not use the developer `.env` or Compose services. Spec 10's `test/wagering-processes.integration-spec.ts` runs three independent Bun/Nest application processes and covers 50 duplicate submissions, competing bets against one balance, parallel distinct wallets, and a real `SIGKILL` after commit but before SQS ACK. The restarted process receives the same command envelope and Inbox `messageId`; the test uses a five-second visibility timeout in its fixture and verifies one debit, one Inbox row, and `wallet.balance == balance reconstructed from ledger`. Existing SQS tests exercise same-queue visibility redelivery; outbox tests exercise competing relay instances and recovery after publish/mark failure.
-
-## Known limitations
-
-- Authentication and provider OIDC identity enforcement are not implemented.
-- MiniStack is a local emulator; cloud AWS behavior still requires environment-specific validation.
-- `/metrics` exposes approximate SQS DLQ depth and is intentionally unauthenticated; restrict access at ingress. The process-crash integration test uses MiniStack and a shortened visibility timeout; validate the corresponding lease behavior against AWS SQS before production deployment.
+- Não há autenticação nem autorização de identidade do provider. A API e `/metrics` exigem restrição de rede até existir controle adequado.
+- MiniStack é um emulador. A suíte de crash usa visibilidade reduzida; comportamento de filas e leases deve ser validado no ambiente AWS antes de produção.
+- O cursor do ledger não oferece snapshot consistente entre páginas; escritas concorrentes podem aparecer conforme a posição de paginação.
+- A entrega da Outbox é pelo menos uma vez, não exatamente uma vez. Eventos inválidos persistidos continuam em retry e exigem investigação operacional.
+- Uma wallet muito disputada é serializada pelo lock de linha; o paralelismo aumenta entre wallets, não dentro da mesma wallet.
